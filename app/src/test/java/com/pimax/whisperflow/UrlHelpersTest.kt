@@ -36,9 +36,9 @@ class UrlHelpersTest {
     }
 
     @Test
-    fun `deriveServiceUrl returns empty string for unparseable URL`() {
-        val result = deriveServiceUrl("not-a-url", 8058)
-        assertEquals("", result)
+    fun `deriveServiceUrl treats bare IP or hostname as host`() {
+        val result = deriveServiceUrl("100.77.85.77", 8058)
+        assertEquals("http://100.77.85.77:8058", result)
     }
 
     @Test
