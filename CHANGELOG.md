@@ -2,6 +2,13 @@
 
 All notable changes to WhisperFlow are documented here.
 
+## [2.8] — English hard-lock + language fix
+
+- **`English` setting fixed** — selecting `English` in Settings now works (previously 500'd: the picker's display name was forwarded verbatim to Groq, which only accepts ISO 639-1 codes). `Auto` behavior unchanged
+- **English hard-lock** — with `English` selected, transcription routes to the LLM Gateway's `/api/v1/audio/translations` endpoint (Groq's English-lock) with `whisper-large-v3` pinned (turbo is rejected on that endpoint) and the language field omitted. Guarantees English output and stops cross-language hallucinations
+- **All call sites covered** — the change lives in `WhisperApi.transcribeViaGateway()`, the single funnel for assistant, voice keyboard, IME input, and on-device engine paths
+- **Note** — gradle `versionName` follows the app's internal 1.x line (1.4 this release); this changelog follows the 2.x line. The drift predates this release (see [2.7]).
+
 ## [2.7] — Mac Continuity: overlay target selector + phone-to-Mac paste
 
 - **📋 TASK / 🖥️ MAC chip selector** — appears above the waveform when the digital assistant overlay opens (long-press); picks the per-session routing target, persisted, MAC is the default

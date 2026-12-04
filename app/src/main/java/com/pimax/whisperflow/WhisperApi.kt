@@ -75,7 +75,8 @@ class WhisperApi(private val baseUrl: String) {
 
             // Very short with only common filler words
             val words = cleaned.split("\\s+".toRegex())
-            val fillerWords = setOf("the", "a", "an", "is", "it", "i", "you", "we", "um", "uh", "oh", "ah", "hmm", "so", "and")
+            val fillerWords =
+                setOf("the", "a", "an", "is", "it", "i", "you", "we", "um", "uh", "oh", "ah", "hmm", "so", "and")
             if (words.size <= 2 && words.all { it in fillerWords }) return null
 
             return text // Return original (not cleaned) if not a hallucination
@@ -152,7 +153,10 @@ class WhisperApi(private val baseUrl: String) {
             // If the user actually spoke (peak >= 0.15), let everything through —
             // even "Thank you" — because they actually said it.
             if (text != null && peakAmplitude < 0.15f && isHallucination(text)) {
-                Log.d(TAG, "Filtered hallucination from quiet chunk (peak=${"%.3f".format(peakAmplitude)}): \"${text.trim()}\"")
+                Log.d(
+                    TAG,
+                    "Filtered hallucination from quiet chunk (peak=${"%.3f".format(peakAmplitude)}): \"${text.trim()}\""
+                )
                 return@withContext null
             }
             if (text != null) {
@@ -172,7 +176,13 @@ class WhisperApi(private val baseUrl: String) {
         language: String? = null
     ): TranscriptionResult = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
-        val url = URL("${gatewayUrl.trimEnd('/')}/api/v1/audio/transcriptions")
+        // "English" hard-locks output via Groq's /translations endpoint (same
+        // pattern as flashcards voice study). That endpoint only accepts
+        // whisper-large-v3, so pin the model there.
+        val isEnglishLock = language == "English"
+        val endpoint = if (isEnglishLock) "api/v1/audio/translations" else "api/v1/audio/transcriptions"
+        val effectiveModel = if (isEnglishLock) "whisper-large-v3" else model
+        val url = URL("${gatewayUrl.trimEnd('/')}/$endpoint")
         val connection = url.openConnection() as HttpURLConnection
         val boundary = "WhisperFlow-${System.currentTimeMillis()}"
 
@@ -201,11 +211,11 @@ class WhisperApi(private val baseUrl: String) {
                 // Model part
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
-                out.writeBytes(model)
+                out.writeBytes(effectiveModel)
                 out.writeBytes("\r\n")
 
                 // Language part
-                if (language != null && language != "Auto") {
+                if (language != null && language != "Auto" && !isEnglishLock) {
                     out.writeBytes("--$boundary\r\n")
                     out.writeBytes("Content-Disposition: form-data; name=\"language\"\r\n\r\n")
                     out.writeBytes(language)
@@ -218,18 +228,20 @@ class WhisperApi(private val baseUrl: String) {
 
             val responseCode = connection.responseCode
             Log.d(TAG, "Gateway response code: $responseCode")
-            
+
             if (responseCode != 200) {
                 val errorBody = try {
                     connection.errorStream?.bufferedReader()?.readText() ?: "no body"
-                } catch (e: Exception) { "unreadable" }
+                } catch (e: Exception) {
+                    "unreadable"
+                }
                 Log.w(TAG, "Gateway STT returned $responseCode: $errorBody")
                 return@withContext TranscriptionResult.failure("Gateway error: $responseCode - $errorBody")
             }
 
             val response = connection.inputStream.bufferedReader().readText()
             Log.d(TAG, "Gateway response body: $response")
-            
+
             val json = JSONObject(response)
             val text = json.optString("text", "")
             val elapsed = System.currentTimeMillis() - startTime
@@ -333,7 +345,8 @@ class WhisperApi(private val baseUrl: String) {
 
         // Very short with only common filler words
         val words = cleaned.split("\\s+".toRegex())
-        val fillerWords = setOf("the", "a", "an", "is", "it", "i", "you", "we", "um", "uh", "oh", "ah", "hmm", "so", "and")
+        val fillerWords =
+            setOf("the", "a", "an", "is", "it", "i", "you", "we", "um", "uh", "oh", "ah", "hmm", "so", "and")
         if (words.size <= 2 && words.all { it in fillerWords }) return true
 
         return false
@@ -374,7 +387,9 @@ class WhisperApi(private val baseUrl: String) {
             if (responseCode != 200) {
                 val errorBody = try {
                     connection.errorStream?.bufferedReader()?.readText() ?: "no body"
-                } catch (_: Exception) { "unreadable" }
+                } catch (_: Exception) {
+                    "unreadable"
+                }
                 Log.w(TAG, "Upload returned $responseCode: $errorBody")
                 return null
             }
@@ -429,7 +444,9 @@ class WhisperApi(private val baseUrl: String) {
             if (responseCode != 200) {
                 val errorBody = try {
                     connection.errorStream?.bufferedReader()?.readText() ?: "no body"
-                } catch (_: Exception) { "unreadable" }
+                } catch (_: Exception) {
+                    "unreadable"
+                }
                 Log.w(TAG, "Call returned $responseCode: $errorBody")
                 return null
             }
@@ -473,6 +490,7 @@ class WhisperApi(private val baseUrl: String) {
                     line.startsWith("event: ") -> {
                         eventType = line.removePrefix("event: ").trim()
                     }
+
                     line.startsWith("data: ") -> {
                         dataLine = line.removePrefix("data: ").trim()
                         if (eventType == "complete" || eventType == null) {
@@ -589,7 +607,7 @@ class WhisperApi(private val baseUrl: String) {
     suspend fun checkHealth(): Boolean = withContext(Dispatchers.IO) {
         // Try /health first (Gateway/Standard APIs)
         if (tryUrl("${baseUrl.trimEnd('/')}/health")) return@withContext true
-        
+
         // Fallback to root / (Gradio/Other servers)
         return@withContext tryUrl("${baseUrl.trimEnd('/')}/")
     }
