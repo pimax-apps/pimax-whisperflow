@@ -72,32 +72,35 @@ class SettingsDataStore(private val context: Context) {
         private val SERVER_ENABLED_KEY = stringPreferencesKey("local_server_enabled")
         private val SERVER_PORT_KEY = stringPreferencesKey("local_server_port")
 
-        const val DEFAULT_SERVER_URL = ""
-        const val DEFAULT_LANGUAGE = "Auto"
+        // Baked owner defaults (Dec 2026) — fresh installs start with the owner's
+        // live phone settings, not blank values. Keep in sync with the phone's DataStore.
+        const val DEFAULT_SERVER_URL = "100.77.85.77"
+        const val DEFAULT_LANGUAGE = "English"
         const val DEFAULT_TASK = "transcribe"
-        const val DEFAULT_INFERENCE_MODE = "GPU_SERVER"
+        const val DEFAULT_INFERENCE_MODE = "LLM_GATEWAY"
         const val DEFAULT_LOCAL_MODEL = "TINY"
         const val DEFAULT_TASKS_URL = ""
         const val DEFAULT_STREAK_URL = ""
         const val DEFAULT_ASSISTANT_URL = ""
         const val MC_TARGET_TASKS = "tasks"
         const val MC_TARGET_MAC = "mac"
-        const val DEFAULT_MC_ENABLED = false
+        const val DEFAULT_MC_ENABLED = true
         const val DEFAULT_MC_TARGET = MC_TARGET_MAC
-        const val DEFAULT_GATEWAY_URL = ""
+        const val DEFAULT_GATEWAY_URL = "http://100.77.85.77:8068"
+        const val DEFAULT_TASKS_ENABLED = "true"
 
         // Transcription tuning defaults
         const val DEFAULT_CHUNK_INTERVAL_MS = 1800L
         const val DEFAULT_SILENCE_TIMEOUT_MS = 1800L
         const val DEFAULT_HALLUCINATION_THRESHOLD = 0.15f
-        const val DEFAULT_TOAST_TEMPLATE = "✅ Copied: {text}"
+        const val DEFAULT_TOAST_TEMPLATE = "✅ Task: {text}"
         const val DEFAULT_SERVER_ENABLED = false
         const val DEFAULT_SERVER_PORT = 8060
 
         // Assistant stop modes: "silence" (auto-stop on silence) or "manual" (stop on power button)
         const val ASSISTANT_STOP_SILENCE = "silence"
         const val ASSISTANT_STOP_MANUAL = "manual"
-        const val DEFAULT_ASSISTANT_STOP_MODE = ASSISTANT_STOP_SILENCE
+        const val DEFAULT_ASSISTANT_STOP_MODE = ASSISTANT_STOP_MANUAL
 
         const val ANIMATION_MODE_SNAKE = "SNAKE"
         const val ANIMATION_MODE_TREE = "TREE"
@@ -174,7 +177,7 @@ class SettingsDataStore(private val context: Context) {
 
     // Tasks connection: enabled/disabled
     val tasksEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[TASKS_ENABLED_KEY] == "true"
+        (preferences[TASKS_ENABLED_KEY] ?: DEFAULT_TASKS_ENABLED) == "true"
     }
 
     suspend fun updateTasksEnabled(enabled: Boolean) {
@@ -217,7 +220,7 @@ class SettingsDataStore(private val context: Context) {
     }
 
     val volumePttEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[VOLUME_PTT_ENABLED_KEY] ?: true
+        preferences[VOLUME_PTT_ENABLED_KEY] ?: false
     }
 
     suspend fun updateVolumePttEnabled(enabled: Boolean) {
@@ -413,7 +416,7 @@ class SettingsDataStore(private val context: Context) {
     }
 
     val liveChunkingEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
-        preferences[LIVE_CHUNKING_ENABLED_KEY] != "false" // Default to true
+        (preferences[LIVE_CHUNKING_ENABLED_KEY] ?: "false") == "true" // Baked default: off
     }
 
     suspend fun updateLiveChunkingEnabled(enabled: Boolean) {

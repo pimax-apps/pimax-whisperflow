@@ -4,39 +4,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 /**
- * Tests for SettingsDataStore constants — verifies no private IPs are baked in
- * and all defaults are in a sensible range.
+ * Tests for SettingsDataStore constants — pins the owner-baked fresh-install
+ * defaults (Dec 2026) so a future release can't silently revert them.
  */
 class SettingsDefaultsTest {
 
     @Test
-    fun `DEFAULT_SERVER_URL is empty — user must configure`() {
-        assertEquals("", SettingsDataStore.DEFAULT_SERVER_URL)
+    fun `DEFAULT_SERVER_URL is the owner's Mac Tailscale IP`() {
+        assertEquals("100.77.85.77", SettingsDataStore.DEFAULT_SERVER_URL)
     }
 
     @Test
-    fun `DEFAULT_TASKS_URL is empty — user must configure`() {
+    fun `DEFAULT_TASKS_URL is empty — derived from server URL`() {
         assertEquals("", SettingsDataStore.DEFAULT_TASKS_URL)
     }
 
     @Test
-    fun `DEFAULT_STREAK_URL is empty — user must configure`() {
+    fun `DEFAULT_STREAK_URL is empty — derived from server URL`() {
         assertEquals("", SettingsDataStore.DEFAULT_STREAK_URL)
     }
 
     @Test
-    fun `DEFAULT_ASSISTANT_URL is empty — user must configure`() {
+    fun `DEFAULT_ASSISTANT_URL is empty — derived from server URL`() {
         assertEquals("", SettingsDataStore.DEFAULT_ASSISTANT_URL)
     }
 
     @Test
-    fun `DEFAULT_GATEWAY_URL is empty — user must configure`() {
-        assertEquals("", SettingsDataStore.DEFAULT_GATEWAY_URL)
+    fun `DEFAULT_GATEWAY_URL points at the owner's Mac gateway`() {
+        assertEquals("http://100.77.85.77:8068", SettingsDataStore.DEFAULT_GATEWAY_URL)
     }
 
     @Test
-    fun `DEFAULT_LANGUAGE is Auto`() {
-        assertEquals("Auto", SettingsDataStore.DEFAULT_LANGUAGE)
+    fun `gateway default host matches server default host`() {
+        val serverHost = SettingsDataStore.DEFAULT_SERVER_URL
+        val gatewayHost = SettingsDataStore.DEFAULT_GATEWAY_URL
+            .removePrefix("http://").removePrefix("https://").substringBefore(':')
+        assertEquals(serverHost, gatewayHost)
+    }
+
+    @Test
+    fun `DEFAULT_LANGUAGE is English — owner hard-lock`() {
+        assertEquals("English", SettingsDataStore.DEFAULT_LANGUAGE)
     }
 
     @Test
@@ -45,8 +53,8 @@ class SettingsDefaultsTest {
     }
 
     @Test
-    fun `DEFAULT_INFERENCE_MODE is GPU_SERVER`() {
-        assertEquals("GPU_SERVER", SettingsDataStore.DEFAULT_INFERENCE_MODE)
+    fun `DEFAULT_INFERENCE_MODE is LLM_GATEWAY`() {
+        assertEquals("LLM_GATEWAY", SettingsDataStore.DEFAULT_INFERENCE_MODE)
     }
 
     @Test
@@ -83,30 +91,27 @@ class SettingsDefaultsTest {
     }
 
     @Test
-    fun `no default URL contains a private IP`() {
-        val defaults = listOf(
-            SettingsDataStore.DEFAULT_SERVER_URL,
-            SettingsDataStore.DEFAULT_TASKS_URL,
-            SettingsDataStore.DEFAULT_STREAK_URL,
-            SettingsDataStore.DEFAULT_ASSISTANT_URL,
-            SettingsDataStore.DEFAULT_GATEWAY_URL
-        )
-        val privateIpPattern = Regex("""(192\.168\.|10\.\d+\.|100\.\d+\.)""")
-        defaults.forEach { url ->
-            assertFalse(
-                "Found private IP in default URL: $url",
-                privateIpPattern.containsMatchIn(url)
-            )
-        }
+    fun `DEFAULT_TASKS_ENABLED is true — owner has Tasks on`() {
+        assertEquals("true", SettingsDataStore.DEFAULT_TASKS_ENABLED)
     }
 
     @Test
-    fun `DEFAULT_MC_ENABLED is false — feature off by default`() {
-        assertFalse(SettingsDataStore.DEFAULT_MC_ENABLED)
+    fun `DEFAULT_MC_ENABLED is true — owner has Mac Continuity on`() {
+        assertTrue(SettingsDataStore.DEFAULT_MC_ENABLED)
     }
 
     @Test
     fun `DEFAULT_MC_TARGET is mac`() {
         assertEquals(SettingsDataStore.MC_TARGET_MAC, SettingsDataStore.DEFAULT_MC_TARGET)
+    }
+
+    @Test
+    fun `DEFAULT_ASSISTANT_STOP_MODE is manual — owner preference`() {
+        assertEquals(SettingsDataStore.ASSISTANT_STOP_MANUAL, SettingsDataStore.DEFAULT_ASSISTANT_STOP_MODE)
+    }
+
+    @Test
+    fun `DEFAULT_TOAST_TEMPLATE is the owner's task template`() {
+        assertEquals("✅ Task: {text}", SettingsDataStore.DEFAULT_TOAST_TEMPLATE)
     }
 }
