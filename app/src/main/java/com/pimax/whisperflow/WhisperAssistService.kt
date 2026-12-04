@@ -70,6 +70,7 @@ class WhisperAssistService : VoiceInteractionService() {
                 Log.d(TAG, "PTT START received → showing session")
                 showSession(Bundle(), 0)
             }
+
             "com.pimax.whisperflow.ACTION_VOICE_KEYBOARD_START" -> {
                 Log.d(TAG, "Voice keyboard START received → routing to accessibility overlay")
                 WhisperAccessibilityService.instance?.showVoiceKeyboardOverlay()
@@ -162,6 +163,10 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
     private var ramblerEnabled: Boolean = false
     private var voiceKeyboardSession: Boolean = false
 
+    // Mac Continuity (per-session state: read once in onShow, set by the chip row)
+    private var sessionMcEnabled: Boolean = false
+    private var sessionTarget: String = SettingsDataStore.MC_TARGET_MAC
+
     // Views
     private var rootLayout: LinearLayout? = null
     private var waveformView: AssistWaveformView? = null
@@ -170,6 +175,9 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
     private var tvLiveText: TextView? = null
     private var tvModeChip: TextView? = null
     private var voiceKbHeader: TextView? = null
+    private var modeSelectorRow: LinearLayout? = null
+    private var chipTasks: TextView? = null
+    private var chipMac: TextView? = null
     private var processingBar: ProgressBar? = null
     private var inferenceGraphView: AssistInferenceGraphView? = null
     private var rippleView: AssistRippleView? = null
@@ -285,8 +293,14 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                 silenceTimeoutMs = settings.silenceTimeoutMs.first()
                 liveChunkingEnabled = settings.liveChunkingEnabled.first()
                 ramblerEnabled = settings.ramblerEnabled.first()
+                sessionMcEnabled = settings.mcEnabled.first()
+                sessionTarget = settings.mcTarget.first()
+                updateModeSelector()
                 val serverUrl = settings.serverUrl.first()
-                Log.d(TAG, "Assistant config: mode=$inferenceMode, stopMode=$assistantStopMode, live=$liveChunkingEnabled, rambler=$ramblerEnabled, voiceKb=$voiceKeyboardSession")
+                Log.d(
+                    TAG,
+                    "Assistant config: mode=$inferenceMode, stopMode=$assistantStopMode, live=$liveChunkingEnabled, rambler=$ramblerEnabled, voiceKb=$voiceKeyboardSession"
+                )
 
                 if (inferenceMode == "LOCAL") {
                     // Initialize local engine
@@ -351,8 +365,7 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                         setStroke(dp(1), 0x88FFCC33.toInt())
                     }
 
-                    val gatewayUrl = settings.gatewayUrl.first()
-                    val api = WhisperApi(serverUrl) // Base URL doesn't matter for gateway call in WhisperApi
+                    val gatewayUrl = settings.gatewayUrl.first().ifEmpty { deriveServiceUrl(serverUrl, 8068) }
                     // We'll trust the gateway is up or let the first chunk/commit fail
                     mainHandler.postDelayed({ startRecording() }, 150)
                 } else {
@@ -391,7 +404,8 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
         val wasVoiceKb = voiceKeyboardSession
         try {
             context.unregisterReceiver(pttReceiver)
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+        }
 
         val wasRecording = isRecording
         var wavFile: java.io.File? = null
@@ -430,7 +444,10 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
         if (wasRecording && wavFile != null) {
             val ctx = context.applicationContext
             val file = wavFile
-            Log.d(TAG, "Session hidden while recording — committing in background (mode=$currentMode, voiceKb=$wasVoiceKb, hasEngine=${currentEngine != null})")
+            Log.d(
+                TAG,
+                "Session hidden while recording — committing in background (mode=$currentMode, voiceKb=$wasVoiceKb, hasEngine=${currentEngine != null})"
+            )
             @OptIn(DelicateCoroutinesApi::class)
             GlobalScope.launch(Dispatchers.IO) {
                 try {
@@ -449,7 +466,9 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                         durationMs = localResult.processingTimeMs
                     } else if (currentMode == "LLM_GATEWAY") {
                         // LLM Gateway
-                        val gatewayUrl = settings.gatewayUrl.first()
+                        val storedGateway = settings.gatewayUrl.first()
+                        val srvUrl = settings.serverUrl.first()
+                        val gatewayUrl = storedGateway.ifEmpty { deriveServiceUrl(srvUrl, 8068) }
                         val api = WhisperApi("")
                         val result = api.transcribeViaGateway(file, gatewayUrl, "whisper-large-v3-turbo", language)
                         if (!result.success) {
@@ -479,20 +498,35 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                             else -> "GPU_SERVER"
                         }
 
-                        // Send to Tasks if enabled
+                        // ── Mac Continuity (wins when selected in the overlay) ──
+                        var sentToMac = false
+                        var macMessage: String? = null
+                        if (!wasVoiceKb && sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_MAC && finalText.isNotBlank()) {
+                            val mcHookUrl = deriveServiceUrl(settings.serverUrl.first(), 8101)
+                            val hookResult = WhisperHookApi(mcHookUrl, "Mac Continuity").send(finalText)
+                            sentToMac = hookResult.success && hookResult.action != "ignored"
+                            macMessage = if (sentToMac) hookResult.message.ifBlank { "🖥️ Sent to Mac" }
+                            else hookResult.message.ifBlank { "⚠️ Mac unreachable" }
+                        }
+
+                        // Send to Tasks if enabled (or explicitly selected as the MC target)
                         var sentToTasks = false
-                        if (!wasVoiceKb && settings.tasksEnabled.first() && !settings.assistantEnabled.first() && finalText.isNotBlank()) {
-                            val tasksUrl = settings.tasksUrl.first()
+                        if (!wasVoiceKb && !sentToMac &&
+                            (settings.tasksEnabled.first() || (sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_TASKS)) &&
+                            !settings.assistantEnabled.first() && finalText.isNotBlank()
+                        ) {
+                            val tasksUrl =
+                                settings.tasksUrl.first().ifEmpty { deriveServiceUrl(settings.serverUrl.first(), 8058) }
                             val tasksApi = TasksApi(tasksUrl)
                             val taskResult = tasksApi.createTask(finalText)
                             sentToTasks = taskResult.success
                             if (sentToTasks) SoundFeedback.playTaskSaved()
                         }
 
-                        // Voice Assistant (skip direct Streak when ON)
+                        // Voice Assistant (skip direct Streak when ON; MC is exclusive)
                         var assistantUsed = false
                         var assistantMessage: String? = null
-                        if (!wasVoiceKb && settings.assistantEnabled.first() && finalText.isNotBlank()) {
+                        if (!wasVoiceKb && settings.assistantEnabled.first() && !sessionMcEnabled && finalText.isNotBlank()) {
                             assistantUsed = true
                             val assistantUrl = settings.assistantUrl.first()
                             val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
@@ -501,7 +535,7 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                         }
 
                         var streakMessage: String? = null
-                        if (!wasVoiceKb && !settings.assistantEnabled.first() && settings.streakEnabled.first() && finalText.isNotBlank()) {
+                        if (!wasVoiceKb && !settings.assistantEnabled.first() && !sessionMcEnabled && settings.streakEnabled.first() && finalText.isNotBlank()) {
                             val streakUrl = settings.streakUrl.first()
                             val streakApi = WhisperHookApi(streakUrl, "Streak")
                             val hookResult = streakApi.send(finalText)
@@ -510,7 +544,15 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                             }
                         }
 
-                        settings.addToHistory(finalText, durationMs, language, audioPath, modeStr, sentToTasks)
+                        settings.addToHistory(
+                            finalText,
+                            durationMs,
+                            language,
+                            audioPath,
+                            modeStr,
+                            sentToTasks,
+                            sentToMac
+                        )
 
                         withContext(Dispatchers.Main) {
                             if (wasVoiceKb) {
@@ -521,9 +563,11 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                                     finalText,
                                     assistantMessage,
                                     streakMessage,
+                                    macMessage,
                                 )
                                 val toastParts = mutableListOf<String>()
                                 if (sentToTasks) toastParts.add("✅ Task")
+                                if (macMessage != null) toastParts.add(macMessage)
                                 if (assistantMessage != null) toastParts.add(assistantMessage)
                                 if (streakMessage != null) toastParts.add(streakMessage)
                                 val toastMsg = when {
@@ -579,6 +623,19 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
             setPadding(0, 0, 0, dp(8))
         }
         rootLayout?.addView(voiceKbHeader)
+
+        modeSelectorRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(6))
+        }
+        chipTasks = buildModeChip(ctx, "📋 TASK", SettingsDataStore.MC_TARGET_TASKS)
+        chipMac = buildModeChip(ctx, "🖥️ MAC", SettingsDataStore.MC_TARGET_MAC)
+        (chipMac?.layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(10)
+        modeSelectorRow?.addView(chipTasks)
+        modeSelectorRow?.addView(chipMac)
+        rootLayout?.addView(modeSelectorRow)
 
         waveformView = AssistWaveformView(ctx).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -694,6 +751,61 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
         w.addView(rootLayout)
 
         return w
+    }
+
+    // ── Mac Continuity mode selector (📋 TASK | 🖥️ MAC) ─────────────────────────
+
+    private fun buildModeChip(ctx: Context, label: String, target: String): TextView = TextView(ctx).apply {
+        text = label
+        textSize = 11f
+        setLetterSpacing(1f)
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setPadding(dp(14), dp(5), dp(14), dp(5))
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        isClickable = true
+        setOnClickListener { selectModeTarget(target) }
+    }
+
+    private fun updateModeSelector() {
+        val visible = !voiceKeyboardSession && sessionMcEnabled
+        modeSelectorRow?.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) refreshModeChips()
+    }
+
+    private fun refreshModeChips() {
+        styleModeChip(chipTasks, sessionTarget == SettingsDataStore.MC_TARGET_TASKS)
+        styleModeChip(chipMac, sessionTarget == SettingsDataStore.MC_TARGET_MAC)
+    }
+
+    private fun styleModeChip(chip: TextView?, selected: Boolean) {
+        chip ?: return
+        val bg = chip.background as? android.graphics.drawable.GradientDrawable ?: return
+        if (selected) {
+            chip.setTextColor(0xFFFF8B00.toInt())
+            bg.setColor(0x66FF8B00.toInt())
+            bg.setStroke(dp(1), 0x99FF8B00.toInt())
+        } else {
+            chip.setTextColor(0x88FFFFFF.toInt())
+            bg.setColor(0x22FFFFFF.toInt())
+            bg.setStroke(0, 0x00FFFFFF.toInt())
+        }
+    }
+
+    private fun selectModeTarget(target: String) {
+        if (isProcessing) return
+        if (target == sessionTarget) return
+        sessionTarget = target
+        refreshModeChips()
+        rootLayout?.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+        sessionScope?.launch { SettingsDataStore(context).updateMcTarget(target) }
+        Log.d(TAG, "🖥️ MC target → $target")
     }
 
     private fun applyVoiceKeyboardPresentation() {
@@ -933,237 +1045,294 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
         val wavFile = recorder.stop()
 
         if (commitFinal && wavFile != null && liveChunks.isNotEmpty()) {
-                val liveText = liveChunks.joinToString(" ").trim()
+            val liveText = liveChunks.joinToString(" ").trim()
 
-                val ctx = context
-                sessionScope?.launch {
-                    val settings = SettingsDataStore(ctx)
-                    var finalText = liveText
+            val ctx = context
+            sessionScope?.launch {
+                val settings = SettingsDataStore(ctx)
+                var finalText = liveText
 
-                    if (ramblerEnabled && liveText.isNotBlank()) {
-                        val gatewayUrl = settings.gatewayUrl.first()
-                        val api = WhisperApi("")
-                        val cleaned = api.cleanRamblerText(gatewayUrl, liveText)
-                        if (cleaned != null && cleaned.trim() != liveText) {
-                            finalText = cleaned.trim()
-                        }
+                if (ramblerEnabled && liveText.isNotBlank()) {
+                    val storedGw = settings.gatewayUrl.first()
+                    val srvUrl = settings.serverUrl.first()
+                    val gatewayUrl = storedGw.ifEmpty { deriveServiceUrl(srvUrl, 8068) }
+                    val api = WhisperApi("")
+                    val cleaned = api.cleanRamblerText(gatewayUrl, liveText)
+                    if (cleaned != null && cleaned.trim() != liveText) {
+                        finalText = cleaned.trim()
                     }
-
-                    settings.updateLastTranscription(finalText)
-                    val audioPath = settings.saveRecordingPermanently(wavFile)
-                    val modeStr = when (inferenceMode) {
-                        "LOCAL" -> "LOCAL:${settings.localModel.first()}"
-                        "LLM_GATEWAY" -> "GATEWAY:whisper-large-v3-turbo"
-                        else -> "GPU_SERVER"
-                    }
-
-                    var sentToTasks = false
-                    if (!wasVoiceKb && settings.tasksEnabled.first() && !settings.assistantEnabled.first() && finalText.isNotBlank()) {
-                        val tasksUrl = settings.tasksUrl.first()
-                        val tasksApi = TasksApi(tasksUrl)
-                        val taskResult = tasksApi.createTask(finalText)
-                        sentToTasks = taskResult.success
-                        if (sentToTasks) SoundFeedback.playTaskSaved()
-                    }
-
-                    var assistantUsed = false
-                    var assistantMessage: String? = null
-                    if (!wasVoiceKb && settings.assistantEnabled.first() && finalText.isNotBlank()) {
-                        assistantUsed = true
-                        val assistantUrl = settings.assistantUrl.first()
-                        val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
-                        val hookResult = assistantApi.send(finalText)
-                        assistantMessage = hookResult.message.ifBlank { "⚠️ Assistant unreachable" }
-                    }
-
-                    var streakMessage: String? = null
-                    if (!wasVoiceKb && !settings.assistantEnabled.first() && settings.streakEnabled.first() && finalText.isNotBlank()) {
-                        val streakUrl = settings.streakUrl.first()
-                        val streakApi = WhisperHookApi(streakUrl, "Streak")
-                        val hookResult = streakApi.send(finalText)
-                        if (hookResult.success && hookResult.action != "ignored") {
-                            streakMessage = hookResult.message
-                        }
-                    }
-
-                    withContext(Dispatchers.Main) {
-                        if (wasVoiceKb) {
-                            finishVoiceKeyboardSession(finalText, wasVoiceKb = true)
-                            SoundFeedback.playSuccess()
-                        } else {
-                            copyTranscriptionUnlessAssistantAnswered(
-                                finalText,
-                                assistantMessage,
-                                streakMessage,
-                            )
-                            SoundFeedback.playSuccess()
-                            val toastParts = mutableListOf<String>()
-                            if (sentToTasks) toastParts.add("✅ Task")
-                            if (assistantMessage != null) toastParts.add(assistantMessage)
-                            if (streakMessage != null) toastParts.add(streakMessage)
-                            val toastMsg = when {
-                                toastParts.isNotEmpty() -> toastParts.joinToString(" • ")
-                                assistantUsed -> assistantMessage ?: "⚠️ Assistant: no response"
-                                else -> "✅ Copied: ${finalText.take(70)}"
-                            }
-                            Toast.makeText(ctx, toastMsg, Toast.LENGTH_LONG).show()
-                        }
-                    }
-
-                    val languageSetting = settings.language.first()
-                    settings.addToHistory(finalText, recorder.durationMs.value, languageSetting, audioPath, modeStr, sentToTasks)
                 }
 
-                dismissOverlay { hide() }
-            } else if (commitFinal && wavFile != null) {
-                // No live chunks — process in background and dismiss immediately
-                val currentEngine = localEngine
-                val currentMode = inferenceMode
-                val ctx = context.applicationContext
-                val capturedLanguageToken = localLanguageToken
+                settings.updateLastTranscription(finalText)
+                val audioPath = settings.saveRecordingPermanently(wavFile)
+                val modeStr = when (inferenceMode) {
+                    "LOCAL" -> "LOCAL:${settings.localModel.first()}"
+                    "LLM_GATEWAY" -> "GATEWAY:whisper-large-v3-turbo"
+                    else -> "GPU_SERVER"
+                }
 
-                Log.d(TAG, "📡 No live chunks — processing in background, dismissing now (voiceKb=$wasVoiceKb)")
+                // ── Mac Continuity (wins when selected in the overlay) ──
+                var sentToMac = false
+                var macMessage: String? = null
+                if (!wasVoiceKb && sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_MAC && finalText.isNotBlank()) {
+                    val mcHookUrl = deriveServiceUrl(settings.serverUrl.first(), 8101)
+                    val hookResult = WhisperHookApi(mcHookUrl, "Mac Continuity").send(finalText)
+                    sentToMac = hookResult.success && hookResult.action != "ignored"
+                    macMessage = if (sentToMac) hookResult.message.ifBlank { "🖥️ Sent to Mac" }
+                    else hookResult.message.ifBlank { "⚠️ Mac unreachable" }
+                }
 
-                dismissOverlay { hide() }
+                var sentToTasks = false
+                if (!wasVoiceKb && !sentToMac &&
+                    (settings.tasksEnabled.first() || (sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_TASKS)) &&
+                    !settings.assistantEnabled.first() && finalText.isNotBlank()
+                ) {
+                    val tasksUrl =
+                        settings.tasksUrl.first().ifEmpty { deriveServiceUrl(settings.serverUrl.first(), 8058) }
+                    val tasksApi = TasksApi(tasksUrl)
+                    val taskResult = tasksApi.createTask(finalText)
+                    sentToTasks = taskResult.success
+                    if (sentToTasks) SoundFeedback.playTaskSaved()
+                }
 
-                // Process in background (survives session close)
-                @OptIn(DelicateCoroutinesApi::class)
-                GlobalScope.launch(Dispatchers.IO) {
-                    try {
-                        val settings = SettingsDataStore(ctx)
-                        val finalText: String
-                        val durationMs: Long
-                        val languageSetting = settings.language.first()
-                        val modeStr: String
+                var assistantUsed = false
+                var assistantMessage: String? = null
+                if (!wasVoiceKb && settings.assistantEnabled.first() && !sessionMcEnabled && finalText.isNotBlank()) {
+                    assistantUsed = true
+                    val assistantUrl = settings.assistantUrl.first()
+                    val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
+                    val hookResult = assistantApi.send(finalText)
+                    assistantMessage = hookResult.message.ifBlank { "⚠️ Assistant unreachable" }
+                }
 
-                        if (currentMode == "LOCAL" && currentEngine != null) {
-                            // Local inference
-                            Log.d(TAG, "📡 Background full transcription → LOCAL engine")
-                            val samples = audioFileToFloatSamples(wavFile)
-                            val localResult = currentEngine.transcribe(samples, capturedLanguageToken)
-                            finalText = localResult.text.trim()
-                            durationMs = localResult.processingTimeMs
-                            modeStr = "LOCAL:${settings.localModel.first()}"
-                        } else if (currentMode == "LLM_GATEWAY") {
-                            // LLM Gateway
-                            val gatewayUrl = settings.gatewayUrl.first()
-                            Log.d(TAG, "📡 Background full transcription → LLM Gateway $gatewayUrl")
+                var streakMessage: String? = null
+                if (!wasVoiceKb && !settings.assistantEnabled.first() && !sessionMcEnabled && settings.streakEnabled.first() && finalText.isNotBlank()) {
+                    val streakUrl = settings.streakUrl.first()
+                    val streakApi = WhisperHookApi(streakUrl, "Streak")
+                    val hookResult = streakApi.send(finalText)
+                    if (hookResult.success && hookResult.action != "ignored") {
+                        streakMessage = hookResult.message
+                    }
+                }
 
+                withContext(Dispatchers.Main) {
+                    if (wasVoiceKb) {
+                        finishVoiceKeyboardSession(finalText, wasVoiceKb = true)
+                        SoundFeedback.playSuccess()
+                    } else {
+                        copyTranscriptionUnlessAssistantAnswered(
+                            finalText,
+                            assistantMessage,
+                            streakMessage,
+                            macMessage,
+                        )
+                        SoundFeedback.playSuccess()
+                        val toastParts = mutableListOf<String>()
+                        if (sentToTasks) toastParts.add("✅ Task")
+                        if (macMessage != null) toastParts.add(macMessage)
+                        if (assistantMessage != null) toastParts.add(assistantMessage)
+                        if (streakMessage != null) toastParts.add(streakMessage)
+                        val toastMsg = when {
+                            toastParts.isNotEmpty() -> toastParts.joinToString(" • ")
+                            assistantUsed -> assistantMessage ?: "⚠️ Assistant: no response"
+                            else -> "✅ Copied: ${finalText.take(70)}"
+                        }
+                        Toast.makeText(ctx, toastMsg, Toast.LENGTH_LONG).show()
+                    }
+                }
+
+                val languageSetting = settings.language.first()
+                settings.addToHistory(
+                    finalText,
+                    recorder.durationMs.value,
+                    languageSetting,
+                    audioPath,
+                    modeStr,
+                    sentToTasks,
+                    sentToMac
+                )
+            }
+
+            dismissOverlay { hide() }
+        } else if (commitFinal && wavFile != null) {
+            // No live chunks — process in background and dismiss immediately
+            val currentEngine = localEngine
+            val currentMode = inferenceMode
+            val ctx = context.applicationContext
+            val capturedLanguageToken = localLanguageToken
+
+            Log.d(TAG, "📡 No live chunks — processing in background, dismissing now (voiceKb=$wasVoiceKb)")
+
+            dismissOverlay { hide() }
+
+            // Process in background (survives session close)
+            @OptIn(DelicateCoroutinesApi::class)
+            GlobalScope.launch(Dispatchers.IO) {
+                try {
+                    val settings = SettingsDataStore(ctx)
+                    val finalText: String
+                    val durationMs: Long
+                    val languageSetting = settings.language.first()
+                    val modeStr: String
+
+                    if (currentMode == "LOCAL" && currentEngine != null) {
+                        // Local inference
+                        Log.d(TAG, "📡 Background full transcription → LOCAL engine")
+                        val samples = audioFileToFloatSamples(wavFile)
+                        val localResult = currentEngine.transcribe(samples, capturedLanguageToken)
+                        finalText = localResult.text.trim()
+                        durationMs = localResult.processingTimeMs
+                        modeStr = "LOCAL:${settings.localModel.first()}"
+                    } else if (currentMode == "LLM_GATEWAY") {
+                        // LLM Gateway
+                        val storedGateway = settings.gatewayUrl.first()
+                        val srvUrl = settings.serverUrl.first()
+                        val gatewayUrl = storedGateway.ifEmpty { deriveServiceUrl(srvUrl, 8068) }
+                        Log.d(TAG, "\uD83D\uDCE1 Background full transcription \u2192 LLM Gateway $gatewayUrl")
+
+                        val api = WhisperApi("")
+                        val result =
+                            api.transcribeViaGateway(wavFile, gatewayUrl, "whisper-large-v3-turbo", languageSetting)
+
+                        if (!result.success || result.text.isBlank()) {
+                            throw Exception(result.error ?: "Gateway transcription failed")
+                        }
+                        finalText = result.text.trim()
+                        durationMs = result.durationMs
+                        modeStr = "GATEWAY:whisper-large-v3-turbo"
+                    } else {
+                        // GPU Server (Default)
+                        val serverUrl = settings.serverUrl.first()
+                        val task = settings.task.first()
+                        Log.d(TAG, "📡 Background full transcription → GPU server $serverUrl")
+
+                        val api = WhisperApi(serverUrl)
+                        val result = api.transcribe(wavFile, languageSetting, task)
+
+                        if (!result.success || result.text.isBlank()) {
+                            throw Exception(result.error ?: "Transcription failed")
+                        }
+                        finalText = result.text.trim()
+                        durationMs = result.durationMs
+                        modeStr = "GPU_SERVER"
+                    }
+
+                    if (finalText.isNotBlank()) {
+                        var processedText = finalText
+
+                        if (ramblerEnabled) {
+                            val storedGw = settings.gatewayUrl.first()
+                            val srvUrl2 = settings.serverUrl.first()
+                            val gatewayUrl = storedGw.ifEmpty { deriveServiceUrl(srvUrl2, 8068) }
                             val api = WhisperApi("")
-                            val result = api.transcribeViaGateway(wavFile, gatewayUrl, "whisper-large-v3-turbo", languageSetting)
-
-                            if (!result.success || result.text.isBlank()) {
-                                throw Exception(result.error ?: "Gateway transcription failed")
+                            val cleaned = api.cleanRamblerText(gatewayUrl, finalText)
+                            if (cleaned != null && cleaned.trim() != finalText) {
+                                processedText = cleaned.trim()
                             }
-                            finalText = result.text.trim()
-                            durationMs = result.durationMs
-                            modeStr = "GATEWAY:whisper-large-v3-turbo"
-                        } else {
-                            // GPU Server (Default)
-                            val serverUrl = settings.serverUrl.first()
-                            val task = settings.task.first()
-                            Log.d(TAG, "📡 Background full transcription → GPU server $serverUrl")
-
-                            val api = WhisperApi(serverUrl)
-                            val result = api.transcribe(wavFile, languageSetting, task)
-
-                            if (!result.success || result.text.isBlank()) {
-                                throw Exception(result.error ?: "Transcription failed")
-                            }
-                            finalText = result.text.trim()
-                            durationMs = result.durationMs
-                            modeStr = "GPU_SERVER"
                         }
 
-                        if (finalText.isNotBlank()) {
-                            var processedText = finalText
+                        settings.updateLastTranscription(processedText)
+                        val audioPath = settings.saveRecordingPermanently(wavFile)
 
-                            if (ramblerEnabled) {
-                                val gatewayUrl = settings.gatewayUrl.first()
-                                val api = WhisperApi("")
-                                val cleaned = api.cleanRamblerText(gatewayUrl, finalText)
-                                if (cleaned != null && cleaned.trim() != finalText) {
-                                    processedText = cleaned.trim()
-                                }
-                            }
-
-                            settings.updateLastTranscription(processedText)
-                            val audioPath = settings.saveRecordingPermanently(wavFile)
-
-                            var sentToTasks = false
-                            if (!wasVoiceKb && settings.tasksEnabled.first() && !settings.assistantEnabled.first() && processedText.isNotBlank()) {
-                                val tasksUrl = settings.tasksUrl.first()
-                                val tasksApi = TasksApi(tasksUrl)
-                                val taskResult = tasksApi.createTask(processedText)
-                                sentToTasks = taskResult.success
-                                if (sentToTasks) SoundFeedback.playTaskSaved()
-                            }
-
-                            var assistantUsed = false
-                            var assistantMessage: String? = null
-                            if (!wasVoiceKb && settings.assistantEnabled.first() && processedText.isNotBlank()) {
-                                assistantUsed = true
-                                val assistantUrl = settings.assistantUrl.first()
-                                val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
-                                val hookResult = assistantApi.send(processedText)
-                                assistantMessage = hookResult.message.ifBlank { "⚠️ Assistant unreachable" }
-                            }
-
-                            var streakMessage: String? = null
-                            if (!wasVoiceKb && !settings.assistantEnabled.first() && settings.streakEnabled.first() && processedText.isNotBlank()) {
-                                val streakUrl = settings.streakUrl.first()
-                                val streakApi = WhisperHookApi(streakUrl, "Streak")
-                                val hookResult = streakApi.send(processedText)
-                                if (hookResult.success && hookResult.action != "ignored") {
-                                    streakMessage = hookResult.message
-                                }
-                            }
-
-                            settings.addToHistory(processedText, durationMs, languageSetting, audioPath, modeStr, sentToTasks)
-                            Log.d(TAG, "✅ Background transcription ($modeStr): ${processedText.take(60)}...")
-
-                            withContext(Dispatchers.Main) {
-                                if (wasVoiceKb) {
-                                    finishVoiceKeyboardSession(processedText, wasVoiceKb = true)
-                                    SoundFeedback.playSuccess()
-                                } else {
-                                    copyTranscriptionUnlessAssistantAnswered(
-                                        processedText,
-                                        assistantMessage,
-                                        streakMessage,
-                                    )
-                                    SoundFeedback.playSuccess()
-
-                                    val toastParts = mutableListOf<String>()
-                                    if (sentToTasks) toastParts.add("✅ Task")
-                                    if (assistantMessage != null) toastParts.add(assistantMessage)
-                                    if (streakMessage != null) toastParts.add(streakMessage)
-                                    val toastMsg = when {
-                                        toastParts.isNotEmpty() -> toastParts.joinToString(" • ")
-                                        assistantUsed -> assistantMessage ?: "⚠️ Assistant: no response"
-                                        else -> "✅ Copied: ${processedText.take(50)}..."
-                                    }
-                                    Toast.makeText(ctx, toastMsg, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        } else {
-                             Log.d(TAG, "📡 Background transcription failed: empty result text")
-                             withContext(Dispatchers.Main) {
-                                 SoundFeedback.playError()
-                                 Toast.makeText(ctx, "⚠ Empty transcription", Toast.LENGTH_SHORT).show()
-                             }
+                        // ── Mac Continuity (wins when selected in the overlay) ──
+                        var sentToMac = false
+                        var macMessage: String? = null
+                        if (!wasVoiceKb && sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_MAC && processedText.isNotBlank()) {
+                            val mcHookUrl = deriveServiceUrl(settings.serverUrl.first(), 8101)
+                            val hookResult = WhisperHookApi(mcHookUrl, "Mac Continuity").send(processedText)
+                            sentToMac = hookResult.success && hookResult.action != "ignored"
+                            macMessage = if (sentToMac) hookResult.message.ifBlank { "🖥️ Sent to Mac" }
+                            else hookResult.message.ifBlank { "⚠️ Mac unreachable" }
                         }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "📡 Background transcription error: ${e.message}")
+
+                        var sentToTasks = false
+                        if (!wasVoiceKb && !sentToMac &&
+                            (settings.tasksEnabled.first() || (sessionMcEnabled && sessionTarget == SettingsDataStore.MC_TARGET_TASKS)) &&
+                            !settings.assistantEnabled.first() && processedText.isNotBlank()
+                        ) {
+                            val tasksUrl =
+                                settings.tasksUrl.first().ifEmpty { deriveServiceUrl(settings.serverUrl.first(), 8058) }
+                            val tasksApi = TasksApi(tasksUrl)
+                            val taskResult = tasksApi.createTask(processedText)
+                            sentToTasks = taskResult.success
+                            if (sentToTasks) SoundFeedback.playTaskSaved()
+                        }
+
+                        var assistantUsed = false
+                        var assistantMessage: String? = null
+                        if (!wasVoiceKb && settings.assistantEnabled.first() && !sessionMcEnabled && processedText.isNotBlank()) {
+                            assistantUsed = true
+                            val assistantUrl = settings.assistantUrl.first()
+                            val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
+                            val hookResult = assistantApi.send(processedText)
+                            assistantMessage = hookResult.message.ifBlank { "⚠️ Assistant unreachable" }
+                        }
+
+                        var streakMessage: String? = null
+                        if (!wasVoiceKb && !settings.assistantEnabled.first() && !sessionMcEnabled && settings.streakEnabled.first() && processedText.isNotBlank()) {
+                            val streakUrl = settings.streakUrl.first()
+                            val streakApi = WhisperHookApi(streakUrl, "Streak")
+                            val hookResult = streakApi.send(processedText)
+                            if (hookResult.success && hookResult.action != "ignored") {
+                                streakMessage = hookResult.message
+                            }
+                        }
+
+                        settings.addToHistory(
+                            processedText,
+                            durationMs,
+                            languageSetting,
+                            audioPath,
+                            modeStr,
+                            sentToTasks,
+                            sentToMac
+                        )
+                        Log.d(TAG, "✅ Background transcription ($modeStr): ${processedText.take(60)}...")
+
+                        withContext(Dispatchers.Main) {
+                            if (wasVoiceKb) {
+                                finishVoiceKeyboardSession(processedText, wasVoiceKb = true)
+                                SoundFeedback.playSuccess()
+                            } else {
+                                copyTranscriptionUnlessAssistantAnswered(
+                                    processedText,
+                                    assistantMessage,
+                                    streakMessage,
+                                    macMessage,
+                                )
+                                SoundFeedback.playSuccess()
+
+                                val toastParts = mutableListOf<String>()
+                                if (sentToTasks) toastParts.add("✅ Task")
+                                if (macMessage != null) toastParts.add(macMessage)
+                                if (assistantMessage != null) toastParts.add(assistantMessage)
+                                if (streakMessage != null) toastParts.add(streakMessage)
+                                val toastMsg = when {
+                                    toastParts.isNotEmpty() -> toastParts.joinToString(" • ")
+                                    assistantUsed -> assistantMessage ?: "⚠️ Assistant: no response"
+                                    else -> "✅ Copied: ${processedText.take(50)}..."
+                                }
+                                Toast.makeText(ctx, toastMsg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    } else {
+                        Log.d(TAG, "📡 Background transcription failed: empty result text")
                         withContext(Dispatchers.Main) {
                             SoundFeedback.playError()
-                            Toast.makeText(ctx, "⚠ ${e.message?.take(30) ?: "Failed"}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "⚠ Empty transcription", Toast.LENGTH_SHORT).show()
                         }
                     }
+                } catch (e: Exception) {
+                    Log.e(TAG, "📡 Background transcription error: ${e.message}")
+                    withContext(Dispatchers.Main) {
+                        SoundFeedback.playError()
+                        Toast.makeText(ctx, "⚠ ${e.message?.take(30) ?: "Failed"}", Toast.LENGTH_SHORT).show()
+                    }
                 }
-            } else {
-                updateUI()
             }
+        } else {
+            updateUI()
+        }
     }
 
     private fun animatePreviewFlash() {
@@ -1203,14 +1372,16 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
         transcription: String,
         assistantMessage: String?,
         streakMessage: String? = null,
+        macMessage: String? = null,
     ) {
         val assistantAnswered = assistantMessage != null &&
-            assistantMessage.isNotBlank() &&
-            !assistantMessage.startsWith("⚠️")
+                assistantMessage.isNotBlank() &&
+                !assistantMessage.startsWith("⚠️")
         val streakAnswered = streakMessage != null && streakMessage.isNotBlank()
-        if (assistantAnswered || streakAnswered) return
+        val macAnswered = macMessage != null && macMessage.isNotBlank() && !macMessage.startsWith("⚠️")
+        if (assistantAnswered || streakAnswered || macAnswered) return
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
-            as? android.content.ClipboardManager
+                as? android.content.ClipboardManager
         clipboard?.setPrimaryClip(
             android.content.ClipData.newPlainText("WhisperFlow", transcription)
         )
@@ -1226,7 +1397,10 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                 val chunkResult = audioRecorder?.saveChunk()
                 if (chunkResult != null) {
                     val idx = chunkIndex++
-                    Log.d(TAG, "📡 Chunk #$idx saved: ${chunkResult.file.length()} bytes, peak=${chunkResult.peakAmplitude}")
+                    Log.d(
+                        TAG,
+                        "📡 Chunk #$idx saved: ${chunkResult.file.length()} bytes, peak=${chunkResult.peakAmplitude}"
+                    )
                     val peak = chunkResult.peakAmplitude
                     val currentEngine = localEngine
                     val currentMode = inferenceMode
@@ -1244,10 +1418,12 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                                 text = WhisperApi.filterHallucinations(localResult.text)
                             } else if (currentMode == "LLM_GATEWAY") {
                                 val settings = SettingsDataStore(context)
-                                val gatewayUrl = settings.gatewayUrl.first()
+                                val storedGateway = settings.gatewayUrl.first()
+                                val srvUrl = settings.serverUrl.first()
+                                val gatewayUrl = storedGateway.ifEmpty { deriveServiceUrl(srvUrl, 8068) }
                                 val language = settings.language.first()
                                 text = if (peak > 0.02f) {
-                                    Log.d(TAG, "📡 Chunk #$idx → LLM Gateway $gatewayUrl")
+                                    Log.d(TAG, "\uD83D\uDCE1 Chunk #$idx \u2192 LLM Gateway $gatewayUrl")
                                     val api = WhisperApi("")
                                     val result = api.transcribeViaGateway(
                                         chunkResult.file, gatewayUrl, "whisper-large-v3-turbo", language
@@ -1284,7 +1460,9 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
 
                                 if (ramblerEnabled) {
                                     val settings = SettingsDataStore(context)
-                                    val gatewayUrl = settings.gatewayUrl.first()
+                                    val storedGw = settings.gatewayUrl.first()
+                                    val srvUrl = settings.serverUrl.first()
+                                    val gatewayUrl = storedGw.ifEmpty { deriveServiceUrl(srvUrl, 8068) }
                                     val api = WhisperApi("")
                                     val joined = liveChunks.joinToString(" ")
                                     val cleaned = api.cleanRamblerText(gatewayUrl, joined)
@@ -1388,9 +1566,11 @@ class WhisperAssistSession(context: Context) : VoiceInteractionSession(context) 
                 isRecording -> {
                     // Minimalist: only the waveform speaks
                 }
+
                 isProcessing -> {
                     findProcessingContainer()?.visibility = View.VISIBLE
                 }
+
                 else -> {
                     findProcessingContainer()?.visibility = View.GONE
                 }
@@ -1615,7 +1795,8 @@ class AssistWaveformView @JvmOverloads constructor(
         // ── Glow layer (behind bars) ─────────────────────────────
         if (isAnimating && historyIndex > 0) {
             val blurRadius = effectiveWidth * 2.5f
-            glowPaint.maskFilter = android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
+            glowPaint.maskFilter =
+                android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
             for (i in 0 until barCount) {
                 val amp = smoothAmplitudes[i]
                 if (amp < 0.12f) continue

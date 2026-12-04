@@ -44,6 +44,10 @@ class SettingsDataStore(private val context: Context) {
         private val ASSISTANT_ENABLED_KEY = stringPreferencesKey("assistant_enabled")
         private val ASSISTANT_URL_KEY = stringPreferencesKey("assistant_url")
 
+        // Mac Continuity (MC) connection settings
+        private val MC_ENABLED_KEY = stringPreferencesKey("mc_enabled")
+        private val MC_TARGET_KEY = stringPreferencesKey("mc_target")
+
         // Assistant settings
         private val ASSISTANT_STOP_MODE_KEY = stringPreferencesKey("assistant_stop_mode")
         private val ASSISTANT_ANIMATION_MODE_KEY = stringPreferencesKey("assistant_animation_mode")
@@ -76,6 +80,10 @@ class SettingsDataStore(private val context: Context) {
         const val DEFAULT_TASKS_URL = ""
         const val DEFAULT_STREAK_URL = ""
         const val DEFAULT_ASSISTANT_URL = ""
+        const val MC_TARGET_TASKS = "tasks"
+        const val MC_TARGET_MAC = "mac"
+        const val DEFAULT_MC_ENABLED = false
+        const val DEFAULT_MC_TARGET = MC_TARGET_MAC
         const val DEFAULT_GATEWAY_URL = ""
 
         // Transcription tuning defaults
@@ -346,10 +354,33 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    // Mac Continuity connection: enabled/disabled (master switch for the chip selector)
+    val mcEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[MC_ENABLED_KEY] == "true"
+    }
+
+    suspend fun updateMcEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[MC_ENABLED_KEY] = if (enabled) "true" else "false"
+        }
+    }
+
+    // Mac Continuity: per-session routing target ("tasks" or "mac"), also the default
+    val mcTarget: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[MC_TARGET_KEY] ?: DEFAULT_MC_TARGET
+    }
+
+    suspend fun updateMcTarget(target: String) {
+        context.dataStore.edit { preferences ->
+            preferences[MC_TARGET_KEY] = target
+        }
+    }
+
     // Transcription tuning: chunk interval
     val chunkIntervalMs: Flow<Long> = context.dataStore.data.map { preferences ->
         preferences[CHUNK_INTERVAL_KEY]?.toLongOrNull() ?: DEFAULT_CHUNK_INTERVAL_MS
     }
+
     suspend fun updateChunkIntervalMs(ms: Long) {
         context.dataStore.edit { it[CHUNK_INTERVAL_KEY] = ms.toString() }
     }
@@ -358,6 +389,7 @@ class SettingsDataStore(private val context: Context) {
     val silenceTimeoutMs: Flow<Long> = context.dataStore.data.map { preferences ->
         preferences[SILENCE_TIMEOUT_KEY]?.toLongOrNull() ?: DEFAULT_SILENCE_TIMEOUT_MS
     }
+
     suspend fun updateSilenceTimeoutMs(ms: Long) {
         context.dataStore.edit { it[SILENCE_TIMEOUT_KEY] = ms.toString() }
     }
@@ -366,6 +398,7 @@ class SettingsDataStore(private val context: Context) {
     val hallucinationThreshold: Flow<Float> = context.dataStore.data.map { preferences ->
         preferences[HALLUCINATION_THRESHOLD_KEY]?.toFloatOrNull() ?: DEFAULT_HALLUCINATION_THRESHOLD
     }
+
     suspend fun updateHallucinationThreshold(threshold: Float) {
         context.dataStore.edit { it[HALLUCINATION_THRESHOLD_KEY] = threshold.toString() }
     }
@@ -374,6 +407,7 @@ class SettingsDataStore(private val context: Context) {
     val toastTemplate: Flow<String> = context.dataStore.data.map { preferences ->
         preferences[TOAST_TEMPLATE_KEY] ?: DEFAULT_TOAST_TEMPLATE
     }
+
     suspend fun updateToastTemplate(template: String) {
         context.dataStore.edit { it[TOAST_TEMPLATE_KEY] = template }
     }
@@ -445,7 +479,15 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
-    suspend fun addToHistory(text: String, durationMs: Long, language: String?, audioFilePath: String? = null, mode: String? = null, sentToTasks: Boolean = false) {
+    suspend fun addToHistory(
+        text: String,
+        durationMs: Long,
+        language: String?,
+        audioFilePath: String? = null,
+        mode: String? = null,
+        sentToTasks: Boolean = false,
+        sentToMac: Boolean = false
+    ) {
         context.dataStore.edit { preferences ->
             val existing = preferences[HISTORY_KEY] ?: "[]"
             try {
@@ -458,6 +500,7 @@ class SettingsDataStore(private val context: Context) {
                     if (audioFilePath != null) put("audio_file", audioFilePath)
                     if (mode != null) put("mode", mode)
                     if (sentToTasks) put("sent_to_tasks", true)
+                    if (sentToMac) put("sent_to_mac", true)
                 }
                 array.put(entry)
 
@@ -476,6 +519,7 @@ class SettingsDataStore(private val context: Context) {
                     if (audioFilePath != null) put("audio_file", audioFilePath)
                     if (mode != null) put("mode", mode)
                     if (sentToTasks) put("sent_to_tasks", true)
+                    if (sentToMac) put("sent_to_mac", true)
                 }
                 fresh.put(entry)
                 preferences[HISTORY_KEY] = fresh.toString()

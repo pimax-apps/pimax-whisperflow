@@ -114,12 +114,30 @@ fun authUrlFromTasksUrl(serviceUrl: String): String {
 }
 
 fun deriveServiceUrl(base: String, port: Int): String {
-    if (base.isEmpty()) return ""
+    val trimmed = base.trim()
+    if (trimmed.isEmpty()) return ""
     return try {
-        val uri = java.net.URI(base)
-        if (uri.host != null) "http://${uri.host}:$port" else ""
+        if (trimmed.startsWith("http")) {
+            val uri = java.net.URI(trimmed)
+            if (uri.host != null) "http://${uri.host}:$port" else ""
+        } else {
+            // Plain IP/hostname
+            "http://${trimmed}:$port"
+        }
     } catch (e: Exception) {
         ""
+    }
+}
+
+/** Extract just the IP/hostname from a stored URL (migration helper) */
+fun extractHost(url: String): String {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return ""
+    if (!trimmed.startsWith("http")) return trimmed
+    return try {
+        java.net.URI(trimmed).host ?: trimmed
+    } catch (e: Exception) {
+        trimmed
     }
 }
 
@@ -214,6 +232,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
     val tasksUrl = deriveServiceUrl(serverUrl, 8058)
     val streakUrl = deriveServiceUrl(serverUrl, 8055)
     val assistantUrl = deriveServiceUrl(serverUrl, 8073)
+    val mcUrl = deriveServiceUrl(serverUrl, 8101)
 
     // Tasks connection state
     var tasksEnabled by remember { mutableStateOf(false) }
@@ -226,6 +245,10 @@ fun MainScreen(audioRecorder: AudioRecorder) {
     // Voice Assistant connection state
     var assistantEnabled by remember { mutableStateOf(false) }
     var isAssistantOnline by remember { mutableStateOf<Boolean?>(null) }
+
+    // Mac Continuity connection state
+    var mcEnabled by remember { mutableStateOf(false) }
+    var isMcOnline by remember { mutableStateOf<Boolean?>(null) }
 
     var isRefreshingConnections by remember { mutableStateOf(false) }
 
@@ -299,7 +322,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                 liveChunks = emptyList()
                 val file = copyUriToCache(context, uri)
                 if (file != null) {
-                    val api = WhisperApi(serverUrl)
+                    val api = WhisperApi(deriveServiceUrl(serverUrl, 7860))
                     val result = api.transcribe(file, language, task)
                     isTranscribing = false
                     if (result.success) {
@@ -331,7 +354,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
 
     // Load settings
     LaunchedEffect(Unit) {
-        serverUrl = settingsStore.serverUrl.first()
+        serverUrl = extractHost(settingsStore.serverUrl.first())
         language = settingsStore.language.first()
         task = settingsStore.task.first()
         inferenceMode = settingsStore.inferenceMode.first()
@@ -344,6 +367,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
         tasksEnabled = settingsStore.tasksEnabled.first()
         streakEnabled = settingsStore.streakEnabled.first()
         assistantEnabled = settingsStore.assistantEnabled.first()
+        mcEnabled = settingsStore.mcEnabled.first()
 
         // Load assistant settings
         assistantStopMode = settingsStore.assistantStopMode.first()
@@ -358,6 +382,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
         hallucinationThreshold = settingsStore.hallucinationThreshold.first()
         toastTemplate = settingsStore.toastTemplate.first()
         localServerEnabled = settingsStore.localServerEnabled.first()
+        liveChunkingEnabled = settingsStore.liveChunkingEnabled.first()
         soundEnabled = settingsStore.soundEnabled.first()
         vibrationEnabled = settingsStore.vibrationEnabled.first()
         vibrationIntensity = settingsStore.vibrationIntensity.first()
@@ -368,8 +393,13 @@ fun MainScreen(audioRecorder: AudioRecorder) {
         SoundFeedback.vibrationIntensity = vibrationIntensity
         localServerPort = settingsStore.localServerPort.first()
 
+        // Ensure gatewayUrl is persisted (derived from serverUrl)
+        if (serverUrl.isNotEmpty()) {
+            settingsStore.updateGatewayUrl(deriveServiceUrl(serverUrl, 8068))
+        }
+
         // Configure transcription engine
-        transcriptionEngine.configureServer(serverUrl, language, gatewayUrl)
+        transcriptionEngine.configureServer(deriveServiceUrl(serverUrl, 7860), language, gatewayUrl)
         transcriptionEngine.setMode(
             when (inferenceMode) {
                 "LOCAL" -> TranscriptionEngine.TranscriptionMode.LOCAL
@@ -403,7 +433,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
     // Health check (only in GPU_SERVER mode)
     LaunchedEffect(serverUrl, inferenceMode) {
         if (inferenceMode == "GPU_SERVER") {
-            val api = WhisperApi(serverUrl)
+            val api = WhisperApi(deriveServiceUrl(serverUrl, 7860))
             isServerOnline = api.checkHealth()
         }
     }
@@ -437,6 +467,14 @@ fun MainScreen(audioRecorder: AudioRecorder) {
         if (assistantEnabled) {
             val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
             isAssistantOnline = assistantApi.checkConnection()
+        }
+    }
+
+    // Mac Continuity service health check
+    LaunchedEffect(mcUrl, mcEnabled) {
+        if (mcEnabled) {
+            val mcApi = WhisperHookApi(mcUrl, "Mac Continuity")
+            isMcOnline = mcApi.checkConnection()
         }
     }
 
@@ -565,19 +603,26 @@ fun MainScreen(audioRecorder: AudioRecorder) {
     }
 
     val onRecord: () -> Unit = {
-        Log.d(TAG, "onRecord tapped: hasPermission=$hasPermission, recorderState=$recorderState, inferenceMode=$inferenceMode, engineState=$engineState")
+        Log.d(
+            TAG,
+            "onRecord tapped: hasPermission=$hasPermission, recorderState=$recorderState, inferenceMode=$inferenceMode, engineState=$engineState"
+        )
         if (!hasPermission) {
             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             when (recorderState) {
                 AudioRecorder.State.IDLE, AudioRecorder.State.STOPPED -> {
-                    Log.d(TAG, "Ready to record check: inferenceMode=$inferenceMode, isServerOnline=$isServerOnline, engineState=$engineState")
+                    Log.d(
+                        TAG,
+                        "Ready to record check: inferenceMode=$inferenceMode, isServerOnline=$isServerOnline, engineState=$engineState"
+                    )
                     if (inferenceMode == "GPU_SERVER" && isServerOnline == false) {
                         Log.w(TAG, "Blocked: GPU server offline")
                         Toast.makeText(context, "⚠ GPU server offline — cannot record", Toast.LENGTH_SHORT).show()
                     } else if (inferenceMode == "LOCAL" && engineState !is TranscriptionEngine.EngineState.Ready) {
                         Log.w(TAG, "Blocked: Local engine not ready. State: $engineState")
-                        Toast.makeText(context, "⚠ Local model not ready — download a model first", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "⚠ Local model not ready — download a model first", Toast.LENGTH_SHORT)
+                            .show()
                     } else {
                         Log.d(TAG, "Starting recording in $inferenceMode mode")
                         transcriptionError = null
@@ -588,6 +633,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                         audioRecorder.start()
                     }
                 }
+
                 AudioRecorder.State.RECORDING -> {
                     SoundFeedback.playStop()
                     val wavFile = audioRecorder.stop()
@@ -659,7 +705,14 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                                     Toast.makeText(context, toastParts.joinToString(" • "), Toast.LENGTH_LONG).show()
                                 }
 
-                                settingsStore.addToHistory(finalText, result.processingTimeMs, result.language, audioPath, modeStr, sentToTasks)
+                                settingsStore.addToHistory(
+                                    finalText,
+                                    result.processingTimeMs,
+                                    result.language,
+                                    audioPath,
+                                    modeStr,
+                                    sentToTasks
+                                )
                                 historyJson = settingsStore.history.first()
                                 SoundFeedback.playSuccess()
                                 Log.d(TAG, "Transcription complete (${result.mode}): ${result.text.take(50)}...")
@@ -730,13 +783,24 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                                     if (assistantMessage != null) toastParts.add(assistantMessage)
                                     if (streakMessage != null) toastParts.add(streakMessage)
                                     if (toastParts.isNotEmpty()) {
-                                        Toast.makeText(context, toastParts.joinToString(" • "), Toast.LENGTH_LONG).show()
+                                        Toast.makeText(context, toastParts.joinToString(" • "), Toast.LENGTH_LONG)
+                                            .show()
                                     }
 
-                                    settingsStore.addToHistory(result.text, result.processingTimeMs, result.language, audioPath, modeStr, sentToTasks)
+                                    settingsStore.addToHistory(
+                                        result.text,
+                                        result.processingTimeMs,
+                                        result.language,
+                                        audioPath,
+                                        modeStr,
+                                        sentToTasks
+                                    )
                                     historyJson = settingsStore.history.first()
                                     SoundFeedback.playSuccess()
-                                    Log.d(TAG, "Live transcription finalized (${result.mode}): ${result.text.take(50)}...")
+                                    Log.d(
+                                        TAG,
+                                        "Live transcription finalized (${result.mode}): ${result.text.take(50)}..."
+                                    )
                                 }
                             } catch (e: Exception) {
                                 isTranscribing = false
@@ -748,7 +812,6 @@ fun MainScreen(audioRecorder: AudioRecorder) {
             }
         }
     }
-
 
 
     // Load pimax-auth identity whenever the Connections tab (index 2) is opened
@@ -812,6 +875,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                     },
                     isServerRunning = isLocalServerRunning
                 )
+
                 1 -> HistoryTab(
                     historyJson = historyJson,
                     onRefresh = {
@@ -837,6 +901,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                         }
                     }
                 )
+
                 2 -> ConnectionsTab(
                     tasksEnabled = tasksEnabled,
                     isTasksOnline = isTasksOnline,
@@ -844,6 +909,8 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                     isStreakOnline = isStreakOnline,
                     assistantEnabled = assistantEnabled,
                     isAssistantOnline = isAssistantOnline,
+                    mcEnabled = mcEnabled,
+                    isMcOnline = isMcOnline,
                     userIdentity = userIdentity,
                     isLoadingIdentity = isLoadingIdentity,
                     onRefreshIdentity = {
@@ -897,10 +964,13 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                                 // Exclusive routing: Assistant replaces direct Tasks/Streak hooks
                                 tasksEnabled = false
                                 streakEnabled = false
+                                mcEnabled = false
                                 settingsStore.updateTasksEnabled(false)
                                 settingsStore.updateStreakEnabled(false)
+                                settingsStore.updateMcEnabled(false)
                                 isTasksOnline = null
                                 isStreakOnline = null
+                                isMcOnline = null
                                 isAssistantOnline = null
                                 val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
                                 isAssistantOnline = assistantApi.checkConnection()
@@ -912,6 +982,34 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                             isAssistantOnline = null
                             val assistantApi = WhisperHookApi(assistantUrl, "Assistant")
                             isAssistantOnline = assistantApi.checkConnection()
+                        }
+                    },
+                    onMcEnabledChange = { enabled ->
+                        mcEnabled = enabled
+                        scope.launch {
+                            settingsStore.updateMcEnabled(enabled)
+                            if (enabled) {
+                                // Exclusive routing: MC replaces Tasks/Streak/Assistant hooks
+                                assistantEnabled = false
+                                tasksEnabled = false
+                                streakEnabled = false
+                                settingsStore.updateAssistantEnabled(false)
+                                settingsStore.updateTasksEnabled(false)
+                                settingsStore.updateStreakEnabled(false)
+                                isAssistantOnline = null
+                                isTasksOnline = null
+                                isStreakOnline = null
+                                isMcOnline = null
+                                val mcApi = WhisperHookApi(mcUrl, "Mac Continuity")
+                                isMcOnline = mcApi.checkConnection()
+                            }
+                        }
+                    },
+                    onTestMcConnection = {
+                        scope.launch {
+                            isMcOnline = null
+                            val mcApi = WhisperHookApi(mcUrl, "Mac Continuity")
+                            isMcOnline = mcApi.checkConnection()
                         }
                     },
                     isRefreshing = isRefreshingConnections,
@@ -946,6 +1044,7 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                         }
                     }
                 )
+
                 3 -> SettingsTab(
                     serverUrl = serverUrl,
                     language = language,
@@ -1009,9 +1108,29 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                         }
                         SoundFeedback.playSuccess()
                     },
-                    onServerUrlChange = { serverUrl = it },
-                    onLanguageChange = { language = it },
-                    onTaskChange = { task = it },
+                    onServerUrlChange = { url ->
+                        serverUrl = url
+                        scope.launch {
+                            settingsStore.updateServerUrl(url)
+                            settingsStore.updateGatewayUrl(deriveServiceUrl(url, 8068))
+                            transcriptionEngine.configureServer(
+                                deriveServiceUrl(url, 7860),
+                                language,
+                                deriveServiceUrl(url, 8068)
+                            )
+                        }
+                    },
+                    onLanguageChange = { lang ->
+                        language = lang
+                        scope.launch {
+                            settingsStore.updateLanguage(lang)
+                            transcriptionEngine.configureServer(deriveServiceUrl(serverUrl, 7860), lang, gatewayUrl)
+                        }
+                    },
+                    onTaskChange = { t ->
+                        task = t
+                        scope.launch { settingsStore.updateTask(t) }
+                    },
                     onInferenceModeChange = { mode ->
                         inferenceMode = mode
                         // Disable live chunking for LLM Gateway as it's not supported/efficient
@@ -1030,7 +1149,11 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                             )
                             // Initialize local engine if switching to LOCAL mode
                             if (mode == "LOCAL") {
-                                val model = try { ModelManager.WhisperModel.valueOf(localModel) } catch(e: Exception) { ModelManager.WhisperModel.BASE }
+                                val model = try {
+                                    ModelManager.WhisperModel.valueOf(localModel)
+                                } catch (e: Exception) {
+                                    ModelManager.WhisperModel.BASE
+                                }
                                 if (model in installedModels) {
                                     transcriptionEngine.initializeLocal(model)
                                 }
@@ -1095,11 +1218,24 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                             settingsStore.updateAssistantAnimationSpeed(speed)
                         }
                     },
-                    onChunkIntervalChange = { chunkIntervalMs = it },
-                    onSilenceTimeoutChange = { silenceTimeoutMs = it },
-                    onHallucinationThresholdChange = { hallucinationThreshold = it },
-                    onToastTemplateChange = { toastTemplate = it },
+                    onChunkIntervalChange = { value ->
+                        chunkIntervalMs = value
+                        scope.launch { settingsStore.updateChunkIntervalMs(value) }
+                    },
+                    onSilenceTimeoutChange = { value ->
+                        silenceTimeoutMs = value
+                        scope.launch { settingsStore.updateSilenceTimeoutMs(value) }
+                    },
+                    onHallucinationThresholdChange = { value ->
+                        hallucinationThreshold = value
+                        scope.launch { settingsStore.updateHallucinationThreshold(value) }
+                    },
+                    onToastTemplateChange = { value ->
+                        toastTemplate = value
+                        scope.launch { settingsStore.updateToastTemplate(value) }
+                    },
                     onLiveChunkingEnabledChange = { enabled ->
+                        liveChunkingEnabled = enabled
                         scope.launch { settingsStore.updateLiveChunkingEnabled(enabled) }
                     },
                     localServerEnabled = localServerEnabled,
@@ -1114,26 +1250,8 @@ fun MainScreen(audioRecorder: AudioRecorder) {
                     },
                     onSave = {
                         scope.launch {
-                            settingsStore.updateServerUrl(serverUrl)
-                            settingsStore.updateLanguage(language)
-                            settingsStore.updateTask(task)
-                            settingsStore.updateInferenceMode(inferenceMode)
-                            settingsStore.updateLocalModel(localModel)
-                            settingsStore.updateAssistantStopMode(assistantStopMode)
-                            settingsStore.updateAssistantAnimationMode(assistantAnimationMode)
-                            settingsStore.updateChunkIntervalMs(chunkIntervalMs)
-                            settingsStore.updateSilenceTimeoutMs(silenceTimeoutMs)
-                            settingsStore.updateHallucinationThreshold(hallucinationThreshold)
-                            settingsStore.updateToastTemplate(toastTemplate)
-                            settingsStore.updateLiveChunkingEnabled(liveChunkingEnabled)
-                            settingsStore.updateLocalServerEnabled(localServerEnabled)
-                            settingsStore.updateLocalServerPort(localServerPort)
-                            settingsStore.updateSoundEnabled(soundEnabled)
-                            settingsStore.updateVibrationEnabled(vibrationEnabled)
-                            settingsStore.updateVibrationIntensity(vibrationIntensity)
-
-                            // Reconfigure engine with new settings
-                            transcriptionEngine.configureServer(serverUrl, language, gatewayUrl)
+                            // All settings already auto-save — just reconfigure engine & test connection
+                            transcriptionEngine.configureServer(deriveServiceUrl(serverUrl, 7860), language, gatewayUrl)
                             transcriptionEngine.setMode(
                                 when (inferenceMode) {
                                     "LOCAL" -> TranscriptionEngine.TranscriptionMode.LOCAL
@@ -1144,20 +1262,20 @@ fun MainScreen(audioRecorder: AudioRecorder) {
 
                             if (inferenceMode == "GPU_SERVER") {
                                 isServerOnline = null
-                                val api = WhisperApi(serverUrl)
+                                val api = WhisperApi(deriveServiceUrl(serverUrl, 7860))
                                 isServerOnline = api.checkHealth()
                             } else if (inferenceMode == "LLM_GATEWAY") {
                                 isGatewayOnline = null
                                 val api = WhisperApi(gatewayUrl)
                                 isGatewayOnline = api.checkHealth()
                             }
-                            Toast.makeText(context, "Settings saved", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "\u2705 Settings applied", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onTestConnection = {
                         scope.launch {
                             isServerOnline = null
-                            val api = WhisperApi(serverUrl)
+                            val api = WhisperApi(deriveServiceUrl(serverUrl, 7860))
                             isServerOnline = api.checkHealth()
                         }
                     },
@@ -1434,6 +1552,7 @@ fun RecordTab(
                     "LLM_GATEWAY" -> "PROCESSING ON GATEWAY..."
                     else -> "PROCESSING ON GPU..."
                 }
+
                 isRecording && liveMode -> "LIVE — TAP TO STOP & FINALIZE"
                 isRecording -> "RECORDING — TAP TO STOP"
                 transcriptionText.isNotEmpty() -> "TAP TO RECORD AGAIN"
@@ -2241,7 +2360,7 @@ fun GpuActivityMonitor(
 // ═══════════════════════════════════════════════════════════════
 
 @Composable
-fun ServerStatusChip(isOnline: Boolean?) {
+fun ServerStatusChip(isOnline: Boolean?, label: String = "GPU") {
     val color = when (isOnline) {
         true -> Emerald
         false -> CoralRed
@@ -2254,8 +2373,8 @@ fun ServerStatusChip(isOnline: Boolean?) {
         label = "pulse"
     )
     val text = when (isOnline) {
-        true -> "GPU ONLINE"
-        false -> "GPU OFFLINE"
+        true -> "$label ONLINE"
+        false -> "$label OFFLINE"
         null -> "CHECKING..."
     }
 
@@ -2590,6 +2709,7 @@ fun HistoryCard(entry: HistoryEntry, onCopy: () -> Unit, onDelete: () -> Unit) {
                             val model = entry.mode!!.removePrefix("GATEWAY:").uppercase()
                             if (model == "LLM_GATEWAY") "GATEWAY" else model.replace("WHISPER-", "").replace("-", " ")
                         }
+
                         else -> "GPU"
                     }
                     val chipColor = when {
@@ -2749,6 +2869,8 @@ fun ConnectionsTab(
     isStreakOnline: Boolean?,
     assistantEnabled: Boolean,
     isAssistantOnline: Boolean?,
+    mcEnabled: Boolean,
+    isMcOnline: Boolean?,
     userIdentity: PimaxAuthApi.WhoAmIResult?,
     isLoadingIdentity: Boolean,
     onRefreshIdentity: () -> Unit,
@@ -2758,6 +2880,8 @@ fun ConnectionsTab(
     onTestStreakConnection: () -> Unit,
     onAssistantEnabledChange: (Boolean) -> Unit,
     onTestAssistantConnection: () -> Unit,
+    onMcEnabledChange: (Boolean) -> Unit,
+    onTestMcConnection: () -> Unit,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     onSave: () -> Unit
@@ -2786,463 +2910,554 @@ fun ConnectionsTab(
             )
         }
     ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .statusBarsPadding()
-    ) {
-        Spacer(Modifier.height(28.dp))
-
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400)) + slideInVertically(initialOffsetY = { -20 })
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp)
+                .statusBarsPadding()
         ) {
-            Column {
-                Text(
-                    "CONNECTIONS",
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Black,
-                    color = WarmWhite,
-                    letterSpacing = 4.sp
-                )
-                Text(
-                    "Send transcriptions to Pi services",
-                    fontSize = 11.sp,
-                    color = WarmGray
-                )
+            Spacer(Modifier.height(28.dp))
+
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400)) + slideInVertically(initialOffsetY = { -20 })
+            ) {
+                Column {
+                    Text(
+                        "CONNECTIONS",
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Black,
+                        color = WarmWhite,
+                        letterSpacing = 4.sp
+                    )
+                    Text(
+                        "Send transcriptions to Pi services",
+                        fontSize = 11.sp,
+                        color = WarmGray
+                    )
+                }
             }
-        }
 
-        Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(14.dp))
 
-        // Identity Card
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 100)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "\uD83D\uDD10 IDENTITY") {
-                if (isLoadingIdentity) {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(
-                            color = Amber,
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 2.dp
-                        )
-                    }
-                } else if (userIdentity?.authenticated == true) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(AmberDim.copy(alpha = 0.25f))
-                                .border(1.dp, Amber.copy(alpha = 0.4f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                userIdentity!!.name.firstOrNull()?.uppercaseChar()?.toString() ?: userIdentity!!.id.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Amber
+            // Identity Card
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 100)) + slideInVertically(initialOffsetY = { 20 })
+            ) {
+                SettingsCard(title = "\uD83D\uDD10 IDENTITY") {
+                    if (isLoadingIdentity) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(
+                                color = Amber,
+                                modifier = Modifier.size(24.dp),
+                                strokeWidth = 2.dp
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                userIdentity!!.name.ifEmpty { userIdentity!!.id },
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = WarmWhite
-                            )
-                            if (userIdentity!!.email.isNotEmpty()) {
+                    } else if (userIdentity?.authenticated == true) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(AmberDim.copy(alpha = 0.25f))
+                                    .border(1.dp, Amber.copy(alpha = 0.4f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Text(
-                                    userIdentity!!.email,
+                                    userIdentity!!.name.firstOrNull()?.uppercaseChar()?.toString()
+                                        ?: userIdentity!!.id.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Amber
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    userIdentity!!.name.ifEmpty { userIdentity!!.id },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = WarmWhite
+                                )
+                                if (userIdentity!!.email.isNotEmpty()) {
+                                    Text(
+                                        userIdentity!!.email,
+                                        fontSize = 10.sp,
+                                        color = WarmGray
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(
+                                            if (userIdentity!!.role == "admin") AmberDim.copy(alpha = 0.25f)
+                                            else Emerald.copy(alpha = 0.15f)
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        userIdentity!!.role.uppercase(),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.sp,
+                                        color = if (userIdentity!!.role == "admin") Amber else Emerald
+                                    )
+                                }
+                            }
+                            IconButton(onClick = onRefreshIdentity, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "Refresh identity",
+                                    tint = Amber.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Not recognized",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = CoralRed
+                                )
+                                Text(
+                                    userIdentity?.error ?: "Check Tailscale connection",
                                     fontSize = 10.sp,
                                     color = WarmGray
                                 )
                             }
-                            Spacer(Modifier.height(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(
-                                        if (userIdentity!!.role == "admin") AmberDim.copy(alpha = 0.25f)
-                                        else Emerald.copy(alpha = 0.15f)
-                                    )
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    userIdentity!!.role.uppercase(),
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp,
-                                    color = if (userIdentity!!.role == "admin") Amber else Emerald
+                            IconButton(onClick = onRefreshIdentity, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "Retry",
+                                    tint = Amber.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
-                        IconButton(onClick = onRefreshIdentity, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = "Refresh identity",
-                                tint = Amber.copy(alpha = 0.6f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
                     }
-                } else {
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Save Button
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 180))
+            ) {
+                PrimaryButton(text = "SAVE CONNECTIONS", onClick = onSave)
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            // Tasks Connection
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 60)) + slideInVertically(initialOffsetY = { 20 })
+            ) {
+                SettingsCard(title = "📋 TASKS") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Not recognized",
-                                fontSize = 13.sp,
+                                "PiMax Tasks",
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = CoralRed
+                                color = WarmWhite
                             )
                             Text(
-                                userIdentity?.error ?: "Check Tailscale connection",
+                                "Auto-create tasks from transcriptions",
                                 fontSize = 10.sp,
                                 color = WarmGray
                             )
                         }
-                        IconButton(onClick = onRefreshIdentity, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = "Retry",
-                                tint = Amber.copy(alpha = 0.6f),
-                                modifier = Modifier.size(18.dp)
+                        Switch(
+                            checked = tasksEnabled,
+                            onCheckedChange = onTasksEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Amber,
+                                checkedTrackColor = AmberDim.copy(alpha = 0.5f),
+                                uncheckedThumbColor = WarmGray,
+                                uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+
+                    AnimatedVisibility(visible = tasksEnabled) {
+                        Column {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when (isTasksOnline) {
+                                                    true -> Emerald
+                                                    false -> CoralRed
+                                                    null -> WarmGray
+                                                }
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        when (isTasksOnline) {
+                                            true -> "CONNECTED"
+                                            false -> "OFFLINE"
+                                            null -> "CHECKING..."
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (isTasksOnline) {
+                                            true -> Emerald
+                                            false -> CoralRed
+                                            null -> WarmGray
+                                        },
+                                        letterSpacing = 1.sp
+                                    )
+                                }
+                                SmallActionButton(text = "TEST", color = Amber, onClick = onTestTasksConnection)
+                            }
+                        }
+                    }
+
+
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Mac Continuity Connection
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 120)) + slideInVertically(initialOffsetY = { 20 })
+            ) {
+                SettingsCard(title = "🖥️ MAC CONTINUITY") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Mac Continuity",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = WarmWhite
+                            )
+                            Text(
+                                "Paste transcriptions into the focused Mac app",
+                                fontSize = 10.sp,
+                                color = WarmGray
+                            )
+                        }
+                        Switch(
+                            checked = mcEnabled,
+                            onCheckedChange = onMcEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = CoralRed,
+                                checkedTrackColor = CoralRed.copy(alpha = 0.5f),
+                                uncheckedThumbColor = WarmGray,
+                                uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+
+                    AnimatedVisibility(visible = mcEnabled) {
+                        Column {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when (isMcOnline) {
+                                                    true -> Emerald
+                                                    false -> CoralRed
+                                                    null -> WarmGray
+                                                }
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        when (isMcOnline) {
+                                            true -> "CONNECTED"
+                                            false -> "OFFLINE"
+                                            null -> "CHECKING..."
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (isMcOnline) {
+                                            true -> Emerald
+                                            false -> CoralRed
+                                            null -> WarmGray
+                                        },
+                                        letterSpacing = 1.sp
+                                    )
+                                }
+                                SmallActionButton(text = "TEST", color = CoralRed, onClick = onTestMcConnection)
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "📋 TASK / 🖥️ MAC selector appears above the waveform",
+                                fontSize = 10.sp,
+                                color = WarmGray,
+                                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
                             )
                         }
                     }
                 }
             }
-        }
 
-        Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(14.dp))
 
-        // Save Button
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 180))
-        ) {
-            PrimaryButton(text = "SAVE CONNECTIONS", onClick = onSave)
-        }
-
-        Spacer(Modifier.height(20.dp))
-
-        // Tasks Connection
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 60)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "📋 TASKS") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "PiMax Tasks",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WarmWhite
-                        )
-                        Text(
-                            "Auto-create tasks from transcriptions",
-                            fontSize = 10.sp,
-                            color = WarmGray
-                        )
-                    }
-                    Switch(
-                        checked = tasksEnabled,
-                        onCheckedChange = onTasksEnabledChange,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Amber,
-                            checkedTrackColor = AmberDim.copy(alpha = 0.5f),
-                            uncheckedThumbColor = WarmGray,
-                            uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
-                        )
-                    )
-                }
-
-                AnimatedVisibility(visible = tasksEnabled) {
-                    Column {
-                        Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when (isTasksOnline) {
-                                                true -> Emerald
-                                                false -> CoralRed
-                                                null -> WarmGray
-                                            }
-                                        )
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    when (isTasksOnline) {
-                                        true -> "CONNECTED"
-                                        false -> "OFFLINE"
-                                        null -> "CHECKING..."
-                                    },
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when (isTasksOnline) {
-                                        true -> Emerald
-                                        false -> CoralRed
-                                        null -> WarmGray
-                                    },
-                                    letterSpacing = 1.sp
-                                )
-                            }
-                            SmallActionButton(text = "TEST", color = Amber, onClick = onTestTasksConnection)
-                        }
-                    }
-                }
-
-
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        // Streak Tracker Connection
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 120)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "🔥 STREAK TRACKER") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Habit Tracking",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WarmWhite
-                        )
-                        Text(
-                            "Complete habits by voice",
-                            fontSize = 10.sp,
-                            color = WarmGray
-                        )
-                    }
-                    Switch(
-                        checked = streakEnabled,
-                        onCheckedChange = onStreakEnabledChange,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Emerald,
-                            checkedTrackColor = Emerald.copy(alpha = 0.5f),
-                            uncheckedThumbColor = WarmGray,
-                            uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
-                        )
-                    )
-                }
-
-                AnimatedVisibility(visible = streakEnabled) {
-                    Column {
-                        Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when (isStreakOnline) {
-                                                true -> Emerald
-                                                false -> CoralRed
-                                                null -> WarmGray
-                                            }
-                                        )
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    when (isStreakOnline) {
-                                        true -> "CONNECTED"
-                                        false -> "OFFLINE"
-                                        null -> "CHECKING..."
-                                    },
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when (isStreakOnline) {
-                                        true -> Emerald
-                                        false -> CoralRed
-                                        null -> WarmGray
-                                    },
-                                    letterSpacing = 1.sp
-                                )
-                            }
-                            SmallActionButton(text = "TEST", color = Emerald, onClick = onTestStreakConnection)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "Say \"complete [habit]\" or \"status\"",
-                            fontSize = 10.sp,
-                            color = WarmGray,
-                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        // Voice Assistant Connection
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 180)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "🤖 ASSISTANT") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "PiMax Voice Assistant",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WarmWhite
-                        )
-                        Text(
-                            "Smart routing — streak commands + chat",
-                            fontSize = 10.sp,
-                            color = WarmGray
-                        )
-                    }
-                    Switch(
-                        checked = assistantEnabled,
-                        onCheckedChange = onAssistantEnabledChange,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Amber,
-                            checkedTrackColor = AmberDim.copy(alpha = 0.5f),
-                            uncheckedThumbColor = WarmGray,
-                            uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
-                        )
-                    )
-                }
-
-                AnimatedVisibility(visible = assistantEnabled) {
-                    Column {
-                        Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when (isAssistantOnline) {
-                                                true -> Emerald
-                                                false -> CoralRed
-                                                null -> WarmGray
-                                            }
-                                        )
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    when (isAssistantOnline) {
-                                        true -> "CONNECTED"
-                                        false -> "OFFLINE"
-                                        null -> "CHECKING..."
-                                    },
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when (isAssistantOnline) {
-                                        true -> Emerald
-                                        false -> CoralRed
-                                        null -> WarmGray
-                                    },
-                                    letterSpacing = 1.sp
-                                )
-                            }
-                            SmallActionButton(text = "TEST", color = Amber, onClick = onTestAssistantConnection)
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "Turn OFF Streak when using Assistant. Say \"complete [habit]\" or \"status\"",
-                            fontSize = 10.sp,
-                            color = WarmGray,
-                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(20.dp))
-
-        // Info
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 240))
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(DarkSlate.copy(alpha = 0.4f))
-                    .padding(14.dp)
+            // Streak Tracker Connection
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 180)) + slideInVertically(initialOffsetY = { 20 })
             ) {
-                Text(
-                    "HOW IT WORKS",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = WarmGray,
-                    letterSpacing = 2.sp
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Enabled connections receive your transcriptions automatically. Each service interprets the text and takes action.",
-                    fontSize = 11.sp,
-                    color = WarmGray,
-                    lineHeight = 16.sp
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "• Assistant: Routes streak commands + general chat (disable Streak when ON)\n• Tasks: Creates a new task\n• Streak: Direct habit matching",
-                    fontSize = 10.sp,
-                    color = MutedGray,
-                    lineHeight = 15.sp
-                )
+                SettingsCard(title = "🔥 STREAK TRACKER") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Habit Tracking",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = WarmWhite
+                            )
+                            Text(
+                                "Complete habits by voice",
+                                fontSize = 10.sp,
+                                color = WarmGray
+                            )
+                        }
+                        Switch(
+                            checked = streakEnabled,
+                            onCheckedChange = onStreakEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Emerald,
+                                checkedTrackColor = Emerald.copy(alpha = 0.5f),
+                                uncheckedThumbColor = WarmGray,
+                                uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+
+                    AnimatedVisibility(visible = streakEnabled) {
+                        Column {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when (isStreakOnline) {
+                                                    true -> Emerald
+                                                    false -> CoralRed
+                                                    null -> WarmGray
+                                                }
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        when (isStreakOnline) {
+                                            true -> "CONNECTED"
+                                            false -> "OFFLINE"
+                                            null -> "CHECKING..."
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (isStreakOnline) {
+                                            true -> Emerald
+                                            false -> CoralRed
+                                            null -> WarmGray
+                                        },
+                                        letterSpacing = 1.sp
+                                    )
+                                }
+                                SmallActionButton(text = "TEST", color = Emerald, onClick = onTestStreakConnection)
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Say \"complete [habit]\" or \"status\"",
+                                fontSize = 10.sp,
+                                color = WarmGray,
+                                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                            )
+                        }
+                    }
+                }
             }
-        }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Voice Assistant Connection
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 240)) + slideInVertically(initialOffsetY = { 20 })
+            ) {
+                SettingsCard(title = "🤖 ASSISTANT") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "PiMax Voice Assistant",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = WarmWhite
+                            )
+                            Text(
+                                "Smart routing — streak commands + chat",
+                                fontSize = 10.sp,
+                                color = WarmGray
+                            )
+                        }
+                        Switch(
+                            checked = assistantEnabled,
+                            onCheckedChange = onAssistantEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Amber,
+                                checkedTrackColor = AmberDim.copy(alpha = 0.5f),
+                                uncheckedThumbColor = WarmGray,
+                                uncheckedTrackColor = MutedGray.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+
+                    AnimatedVisibility(visible = assistantEnabled) {
+                        Column {
+                            Spacer(Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when (isAssistantOnline) {
+                                                    true -> Emerald
+                                                    false -> CoralRed
+                                                    null -> WarmGray
+                                                }
+                                            )
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        when (isAssistantOnline) {
+                                            true -> "CONNECTED"
+                                            false -> "OFFLINE"
+                                            null -> "CHECKING..."
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = when (isAssistantOnline) {
+                                            true -> Emerald
+                                            false -> CoralRed
+                                            null -> WarmGray
+                                        },
+                                        letterSpacing = 1.sp
+                                    )
+                                }
+                                SmallActionButton(text = "TEST", color = Amber, onClick = onTestAssistantConnection)
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Turn OFF Streak when using Assistant. Say \"complete [habit]\" or \"status\"",
+                                fontSize = 10.sp,
+                                color = WarmGray,
+                                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            // Info
+            AnimatedVisibility(
+                visible = isVisible,
+                enter = fadeIn(tween(400, delayMillis = 240))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(DarkSlate.copy(alpha = 0.4f))
+                        .padding(14.dp)
+                ) {
+                    Text(
+                        "HOW IT WORKS",
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = WarmGray,
+                        letterSpacing = 2.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Enabled connections receive your transcriptions automatically. Each service interprets the text and takes action.",
+                        fontSize = 11.sp,
+                        color = WarmGray,
+                        lineHeight = 16.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "• Assistant: Routes streak commands + general chat (disable Streak when ON)\n• Tasks: Creates a new task\n• Streak: Direct habit matching",
+                        fontSize = 10.sp,
+                        color = MutedGray,
+                        lineHeight = 15.sp
+                    )
+                }
+            }
 
 
 
-        Spacer(Modifier.height(32.dp))
-    } // Column
+            Spacer(Modifier.height(32.dp))
+        } // Column
     } // PullToRefreshBox
 }
 
@@ -3337,51 +3552,12 @@ fun SettingsTab(
 
         Spacer(Modifier.height(20.dp))
 
-        // Live Chunking Toggle
+        // ═══════════════════════════════════════════════════════
+        // 1. INFERENCE MODE — the core "how" of transcription
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
             enter = fadeIn(tween(400, delayMillis = 40)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "LIVE CHUNKING") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Enable Real-time Transcription",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = WarmWhite
-                        )
-                        Text(
-                            "Shows intermediate results while recording",
-                            fontSize = 10.sp,
-                            color = WarmGray
-                        )
-                    }
-                    Switch(
-                        checked = liveChunkingEnabled,
-                        onCheckedChange = onLiveChunkingEnabledChange,
-                        enabled = inferenceMode != "LLM_GATEWAY",
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Amber,
-                            checkedTrackColor = AmberDim,
-                            uncheckedThumbColor = WarmGray,
-                            uncheckedTrackColor = DarkSlate,
-                            disabledCheckedThumbColor = Amber.copy(alpha = 0.5f),
-                            disabledCheckedTrackColor = AmberDim.copy(alpha = 0.5f)
-                        )
-                    )
-                }
-            }
-        }
-
-        // Inference Mode
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 60)) + slideInVertically(initialOffsetY = { 20 })
         ) {
             SettingsCard(title = "INFERENCE MODE") {
                 Row(
@@ -3425,16 +3601,15 @@ fun SettingsTab(
         // Local Model Settings (only visible in LOCAL mode)
         AnimatedVisibility(
             visible = isVisible && inferenceMode == "LOCAL",
-            enter = fadeIn(tween(400, delayMillis = 80)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 60)) + slideInVertically(initialOffsetY = { 20 })
         ) {
             SettingsCard(title = "LOCAL MODEL") {
-                // Model picker
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ModelManager.WhisperModel.values().forEach { model ->
                         val isInstalled = model in installedModels
                         val isSelected = localModel == model.name
                         val isDownloading = downloadState is ModelManager.DownloadState.Downloading &&
-                            (downloadState as ModelManager.DownloadState.Downloading).model == model
+                                (downloadState as ModelManager.DownloadState.Downloading).model == model
 
                         Row(
                             modifier = Modifier
@@ -3468,26 +3643,28 @@ fun SettingsTab(
                                     if (isInstalled) {
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            "✓",
+                                            "\u2713",
                                             fontSize = 12.sp,
                                             color = Emerald
                                         )
                                     }
                                 }
                                 Text(
-                                    "${model.sizeBytes / 1_000_000}MB • ${model.speedEstimate}",
+                                    "${model.sizeBytes / 1_000_000}MB \u2022 ${model.speedEstimate}",
                                     fontSize = 10.sp,
                                     color = WarmGray
                                 )
                                 val description = when (model) {
-                                    ModelManager.WhisperModel.TINY -> "⚡ Fastest — OK for short English. Struggles with accents & long audio."
-                                    ModelManager.WhisperModel.BASE -> "⭐ Best balance — good English + multilingual. Recommended for daily use."
-                                    ModelManager.WhisperModel.SMALL -> "🎯 Best quality — near-GPU accuracy. Slower, needs more RAM."
+                                    ModelManager.WhisperModel.TINY -> "\u26A1 Fastest \u2014 OK for short English. Struggles with accents & long audio."
+                                    ModelManager.WhisperModel.BASE -> "\u2B50 Best balance \u2014 good English + multilingual. Recommended for daily use."
+                                    ModelManager.WhisperModel.SMALL -> "\uD83C\uDFAF Best quality \u2014 near-GPU accuracy. Slower, needs more RAM."
                                 }
                                 Text(
                                     description,
                                     fontSize = 9.sp,
-                                    color = if (model == ModelManager.WhisperModel.BASE) Amber.copy(alpha = 0.7f) else WarmGray.copy(alpha = 0.7f),
+                                    color = if (model == ModelManager.WhisperModel.BASE) Amber.copy(alpha = 0.7f) else WarmGray.copy(
+                                        alpha = 0.7f
+                                    ),
                                     lineHeight = 12.sp,
                                     modifier = Modifier.padding(top = 2.dp)
                                 )
@@ -3510,6 +3687,7 @@ fun SettingsTab(
                                         )
                                     }
                                 }
+
                                 isInstalled -> {
                                     SmallActionButton(
                                         text = "DELETE",
@@ -3517,6 +3695,7 @@ fun SettingsTab(
                                         onClick = { onDeleteModel(model) }
                                     )
                                 }
+
                                 else -> {
                                     SmallActionButton(
                                         text = "DOWNLOAD",
@@ -3566,6 +3745,7 @@ fun SettingsTab(
                             color = Amber
                         )
                     }
+
                     is ModelManager.DownloadState.Failed -> {
                         Spacer(Modifier.height(6.dp))
                         Text(
@@ -3574,6 +3754,7 @@ fun SettingsTab(
                             color = CoralRed
                         )
                     }
+
                     is ModelManager.DownloadState.Completed -> {
                         Spacer(Modifier.height(6.dp))
                         Text(
@@ -3582,76 +3763,11 @@ fun SettingsTab(
                             color = Emerald
                         )
                     }
+
                     else -> {}
                 }
             }
         }
-
-        // Distributed STT Server
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 100)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "DISTRIBUTED STT SERVER") {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Host Local STT Hub",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = WarmWhite
-                            )
-                            Text(
-                                "Allows other apps to use this Whisper engine",
-                                fontSize = 10.sp,
-                                color = WarmGray
-                            )
-                        }
-                        Switch(
-                            checked = localServerEnabled,
-                            onCheckedChange = onLocalServerEnabledChange,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Emerald,
-                                checkedTrackColor = Emerald.copy(alpha = 0.3f),
-                                uncheckedThumbColor = WarmGray,
-                                uncheckedTrackColor = DarkSlate
-                            )
-                        )
-                    }
-
-                    if (localServerEnabled) {
-                        OutlinedTextField(
-                            value = localServerPort.toString(),
-                            onValueChange = { onLocalServerPortChange(it.toIntOrNull() ?: 8060) },
-                            label = { Text("Server Port", fontSize = 12.sp) },
-                            modifier = Modifier.fillMaxWidth(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = Amber,
-                                unfocusedBorderColor = MutedGray,
-                                focusedTextColor = WarmWhite,
-                                unfocusedTextColor = WarmWhite
-                            ),
-                            shape = RoundedCornerShape(12.dp)
-                        )
-
-                        Text(
-                            "URL: http://localhost:$localServerPort/transcribe",
-                            fontSize = 10.sp,
-                            color = Amber.copy(alpha = 0.8f),
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
 
         // PI Server URL (GPU Server and LLM Gateway both derive from this)
         AnimatedVisibility(
@@ -3662,9 +3778,27 @@ fun SettingsTab(
                 StyledTextField(
                     value = serverUrl,
                     onValueChange = onServerUrlChange,
-                    placeholder = "http://your-pi-ip:7860",
-                    keyboardType = KeyboardType.Uri
+                    placeholder = "100.70.125.67",
+                    keyboardType = KeyboardType.Number
                 )
+                if (inferenceMode == "LLM_GATEWAY") {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Only the IP/hostname is used \u2014 all ports are derived",
+                        fontSize = 9.sp,
+                        color = WarmGray.copy(alpha = 0.7f)
+                    )
+                    val derivedGateway = deriveServiceUrl(serverUrl, 8068)
+                    if (derivedGateway.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Testing: $derivedGateway",
+                            fontSize = 10.sp,
+                            color = Emerald.copy(alpha = 0.8f),
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3672,41 +3806,118 @@ fun SettingsTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (inferenceMode == "LLM_GATEWAY") {
-                        ServerStatusChip(isGatewayOnline)
-                        SmallActionButton(text = "TEST", color = Amber, onClick = onTestGatewayConnection)
+                        ServerStatusChip(isGatewayOnline, "GATEWAY")
                     } else {
-                        ServerStatusChip(isServerOnline)
-                        SmallActionButton(text = "TEST", color = Amber, onClick = onTestConnection)
+                        ServerStatusChip(isServerOnline, "GPU")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallActionButton(
+                            text = "TEST",
+                            color = Amber,
+                            onClick = if (inferenceMode == "LLM_GATEWAY") onTestGatewayConnection else onTestConnection
+                        )
+                        SmallActionButton(text = "SAVE", color = SkyBlue, onClick = onSave)
                     }
                 }
                 if (inferenceMode == "LLM_GATEWAY") {
-                    val derivedGateway = deriveServiceUrl(serverUrl, 8068)
-                    if (derivedGateway.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "Gateway: $derivedGateway",
-                            fontSize = 10.sp,
-                            color = Emerald.copy(alpha = 0.8f),
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
-                        )
-                        Text(
-                            "Ultra-fast relay via Groq Whisper-Large-V3-Turbo",
-                            fontSize = 10.sp,
-                            color = Emerald.copy(alpha = 0.6f)
-                        )
-                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Ultra-fast relay via Groq Whisper-Large-V3-Turbo",
+                        fontSize = 10.sp,
+                        color = Emerald.copy(alpha = 0.6f)
+                    )
                 }
             }
         }
 
         Spacer(Modifier.height(14.dp))
 
-        // Language
+        // ═══════════════════════════════════════════════════════
+        // 2. REAL-TIME RECORDING — chunking behavior
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 160)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 100)) + slideInVertically(initialOffsetY = { 20 })
         ) {
-            SettingsCard(title = "LANGUAGE") {
+            SettingsCard(title = "REAL-TIME RECORDING") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Live Chunking",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = WarmWhite
+                        )
+                        Text(
+                            "Shows intermediate results while recording",
+                            fontSize = 10.sp,
+                            color = WarmGray
+                        )
+                    }
+                    Switch(
+                        checked = liveChunkingEnabled,
+                        onCheckedChange = onLiveChunkingEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Amber,
+                            checkedTrackColor = AmberDim,
+                            uncheckedThumbColor = WarmGray,
+                            uncheckedTrackColor = DarkSlate
+                        )
+                    )
+                }
+
+                if (liveChunkingEnabled) {
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "Chunk Interval: ${String.format("%.1f", chunkIntervalMs / 1000.0)}s",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = WarmWhite
+                    )
+                    Slider(
+                        value = chunkIntervalMs.toFloat(),
+                        onValueChange = { onChunkIntervalChange(it.toLong()) },
+                        valueRange = 1000f..4000f,
+                        steps = 14,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Amber,
+                            activeTrackColor = Amber,
+                            inactiveTrackColor = MutedGray
+                        )
+                    )
+                    Text(
+                        "How often audio is sent for interim transcription",
+                        fontSize = 9.sp,
+                        color = WarmGray.copy(alpha = 0.7f)
+                    )
+                }
+
+                if (inferenceMode == "LLM_GATEWAY" && liveChunkingEnabled) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "\u26A0\uFE0F Live chunking has no effect in Gateway mode (full-file transcription only)",
+                        fontSize = 10.sp,
+                        color = Copper.copy(alpha = 0.8f)
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // ═══════════════════════════════════════════════════════
+        // 3. LANGUAGE & TASK
+        // ═══════════════════════════════════════════════════════
+        AnimatedVisibility(
+            visible = isVisible,
+            enter = fadeIn(tween(400, delayMillis = 140)) + slideInVertically(initialOffsetY = { 20 })
+        ) {
+            SettingsCard(title = "LANGUAGE & TASK") {
                 val languages = listOf(
                     "Auto" to "Auto Detect",
                     "English" to "English",
@@ -3728,17 +3939,11 @@ fun SettingsTab(
                     selected = language,
                     onSelect = onLanguageChange
                 )
-            }
-        }
 
-        Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
+                Spacer(Modifier.height(12.dp))
 
-        // Task
-        AnimatedVisibility(
-            visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 240)) + slideInVertically(initialOffsetY = { 20 })
-        ) {
-            SettingsCard(title = "TRANSCRIPTION TASK") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -3758,20 +3963,21 @@ fun SettingsTab(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    if (task == "translate") "Audio → English text" else "Audio → Same language text",
+                    if (task == "translate") "Audio \u2192 English text" else "Audio \u2192 Same language text",
                     fontSize = 10.sp,
                     color = WarmGray
                 )
             }
-
         }
 
         Spacer(Modifier.height(14.dp))
 
-        // Assistant Settings
+        // ═══════════════════════════════════════════════════════
+        // 4. ASSISTANT — power button behavior
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 280)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 180)) + slideInVertically(initialOffsetY = { 20 })
         ) {
             SettingsCard(title = "ASSISTANT (POWER BUTTON)") {
                 Text(
@@ -3808,7 +4014,32 @@ fun SettingsTab(
                     color = if (assistantStopMode == SettingsDataStore.ASSISTANT_STOP_MANUAL) Copper else WarmGray
                 )
 
+                // Silence timeout slider (contextual — only matters in SILENCE mode)
+                if (assistantStopMode == SettingsDataStore.ASSISTANT_STOP_SILENCE) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Silence Timeout: ${String.format("%.1f", silenceTimeoutMs / 1000.0)}s",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = WarmWhite
+                    )
+                    Slider(
+                        value = silenceTimeoutMs.toFloat(),
+                        onValueChange = { onSilenceTimeoutChange(it.toLong()) },
+                        valueRange = 1000f..4000f,
+                        steps = 14,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Amber,
+                            activeTrackColor = Amber,
+                            inactiveTrackColor = MutedGray
+                        )
+                    )
+                }
+
                 Spacer(Modifier.height(16.dp))
+                HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
+                Spacer(Modifier.height(12.dp))
 
                 Text(
                     "Animation Style",
@@ -3876,10 +4107,12 @@ fun SettingsTab(
 
         Spacer(Modifier.height(14.dp))
 
-        // Hardware Buttons
+        // ═══════════════════════════════════════════════════════
+        // 5. HARDWARE BUTTONS
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 320)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 220)) + slideInVertically(initialOffsetY = { 20 })
         ) {
             SettingsCard(title = "HARDWARE BUTTONS") {
                 // Volume PTT
@@ -3946,14 +4179,14 @@ fun SettingsTab(
 
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "⚠️ Requires Accessibility Permission",
+                        "\u26A0\uFE0F Requires Accessibility Permission",
                         color = Amber,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
 
-                // Voice Keyboard — double-tap power → live type into focused field
+                // Voice Keyboard
                 Spacer(Modifier.height(16.dp))
                 HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
                 Spacer(Modifier.height(12.dp))
@@ -3998,13 +4231,13 @@ fun SettingsTab(
                     ) {
                         Text(
                             "Samsung Side key:\n" +
-                            "Settings → Advanced features → Side key → Double press → Open app → WhisperFlow Voice Keyboard\n\n" +
-                            "Samsung Routines / shortcuts:\n" +
-                            "Action: com.pimax.whisperflow.ACTION_VOICE_KEYBOARD\n" +
-                            "Or long-press WhisperFlow icon → Voice Keyboard\n\n" +
-                            "ADB test:\n" +
-                            "am start -a com.pimax.whisperflow.ACTION_VOICE_KEYBOARD -n com.pimax.whisperflow/.VoiceKeyboardTriggerActivity\n\n" +
-                            "Fallback: double-tap Volume Down. Long-press power still creates tasks.",
+                                    "Settings \u2192 Advanced features \u2192 Side key \u2192 Double press \u2192 Open app \u2192 WhisperFlow Voice Keyboard\n\n" +
+                                    "Samsung Routines / shortcuts:\n" +
+                                    "Action: com.pimax.whisperflow.ACTION_VOICE_KEYBOARD\n" +
+                                    "Or long-press WhisperFlow icon \u2192 Voice Keyboard\n\n" +
+                                    "ADB test:\n" +
+                                    "am start -a com.pimax.whisperflow.ACTION_VOICE_KEYBOARD -n com.pimax.whisperflow/.VoiceKeyboardTriggerActivity\n\n" +
+                                    "Fallback: double-tap Volume Down. Long-press power still creates tasks.",
                             color = WarmWhite,
                             fontSize = 10.sp,
                             modifier = Modifier.padding(10.dp),
@@ -4013,7 +4246,7 @@ fun SettingsTab(
                     }
                 }
 
-                // Digital Assistant Overlay (Power / Side button long-press)
+                // Digital Assistant Overlay
                 Spacer(Modifier.height(16.dp))
                 HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
                 Spacer(Modifier.height(12.dp))
@@ -4039,7 +4272,7 @@ fun SettingsTab(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (hasOverlay) "✓ Overlay permission granted" else "Overlay permission required",
+                            if (hasOverlay) "\u2713 Overlay permission granted" else "Overlay permission required",
                             color = if (hasOverlay) Emerald else CoralRed,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
@@ -4073,7 +4306,7 @@ fun SettingsTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Samsung (S24 etc):  Settings → Advanced features → Side key → Press & hold → Open app → WhisperFlow\n\nThis is required — the system setting alone is not enough on One UI.",
+                        "Samsung (S24 etc):  Settings \u2192 Advanced features \u2192 Side key \u2192 Press & hold \u2192 Open app \u2192 WhisperFlow\n\nThis is required \u2014 the system setting alone is not enough on One UI.",
                         color = WarmWhite,
                         fontSize = 10.sp,
                         modifier = Modifier.padding(10.dp),
@@ -4085,13 +4318,14 @@ fun SettingsTab(
 
         Spacer(Modifier.height(14.dp))
 
-        // Sound & Haptics
+        // ═══════════════════════════════════════════════════════
+        // 6. SOUND & HAPTICS
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 320)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 260)) + slideInVertically(initialOffsetY = { 20 })
         ) {
             SettingsCard(title = "SOUND & HAPTICS") {
-                // Sound Feedback Switch
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4125,7 +4359,6 @@ fun SettingsTab(
                 HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
                 Spacer(Modifier.height(12.dp))
 
-                // Vibration Feedback Switch
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4184,56 +4417,14 @@ fun SettingsTab(
 
         Spacer(Modifier.height(14.dp))
 
-        // Transcription Tuning
+        // ═══════════════════════════════════════════════════════
+        // 7. ADVANCED — power-user tuning & extras
+        // ═══════════════════════════════════════════════════════
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 320)) + slideInVertically(initialOffsetY = { 20 })
+            enter = fadeIn(tween(400, delayMillis = 300)) + slideInVertically(initialOffsetY = { 20 })
         ) {
-            SettingsCard(title = "TRANSCRIPTION TUNING") {
-                // Chunk Interval
-                Text(
-                    "Chunk Interval: ${String.format("%.1f", chunkIntervalMs / 1000.0)}s",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = WarmWhite
-                )
-                Slider(
-                    value = chunkIntervalMs.toFloat(),
-                    onValueChange = { onChunkIntervalChange(it.toLong()) },
-                    valueRange = 1000f..4000f,
-                    steps = 14,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Amber,
-                        activeTrackColor = Amber,
-                        inactiveTrackColor = MutedGray
-                    )
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                // Silence Timeout (assistant)
-                Text(
-                    "Silence Timeout (assistant): ${String.format("%.1f", silenceTimeoutMs / 1000.0)}s",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = WarmWhite
-                )
-                Slider(
-                    value = silenceTimeoutMs.toFloat(),
-                    onValueChange = { onSilenceTimeoutChange(it.toLong()) },
-                    valueRange = 1000f..4000f,
-                    steps = 14,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Amber,
-                        activeTrackColor = Amber,
-                        inactiveTrackColor = MutedGray
-                    )
-                )
-
-                Spacer(Modifier.height(8.dp))
-
+            SettingsCard(title = "ADVANCED") {
                 // Hallucination Filter
                 Text(
                     "Hallucination Filter: ${String.format("%.2f", hallucinationThreshold)}",
@@ -4255,11 +4446,11 @@ fun SettingsTab(
                 )
                 Text(
                     "Lower = stricter filtering of hallucinated phrases",
-                    fontSize = 10.sp,
-                    color = WarmGray
+                    fontSize = 9.sp,
+                    color = WarmGray.copy(alpha = 0.7f)
                 )
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(14.dp))
 
                 // Toast Template
                 Text(
@@ -4279,6 +4470,7 @@ fun SettingsTab(
                 HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
                 Spacer(Modifier.height(12.dp))
 
+                // Rambler
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4307,6 +4499,66 @@ fun SettingsTab(
                         )
                     )
                 }
+
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider(color = MutedGray.copy(alpha = 0.3f))
+                Spacer(Modifier.height(12.dp))
+
+                // Distributed STT Server
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Host Local STT Hub",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = WarmWhite
+                        )
+                        Text(
+                            "Allows other apps to use this Whisper engine",
+                            fontSize = 10.sp,
+                            color = WarmGray
+                        )
+                    }
+                    Switch(
+                        checked = localServerEnabled,
+                        onCheckedChange = onLocalServerEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Emerald,
+                            checkedTrackColor = Emerald.copy(alpha = 0.3f),
+                            uncheckedThumbColor = WarmGray,
+                            uncheckedTrackColor = DarkSlate
+                        )
+                    )
+                }
+
+                if (localServerEnabled) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = localServerPort.toString(),
+                        onValueChange = { onLocalServerPortChange(it.toIntOrNull() ?: 8060) },
+                        label = { Text("Server Port", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Amber,
+                            unfocusedBorderColor = MutedGray,
+                            focusedTextColor = WarmWhite,
+                            unfocusedTextColor = WarmWhite
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "URL: http://localhost:$localServerPort/transcribe",
+                        fontSize = 10.sp,
+                        color = Amber.copy(alpha = 0.8f),
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                    )
+                }
             }
         }
 
@@ -4315,9 +4567,9 @@ fun SettingsTab(
         // Save
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 400))
+            enter = fadeIn(tween(400, delayMillis = 340))
         ) {
-            PrimaryButton(text = "SAVE SETTINGS", onClick = onSave)
+            PrimaryButton(text = "TEST CONNECTION", onClick = onSave)
         }
 
         Spacer(Modifier.height(14.dp))
@@ -4325,7 +4577,7 @@ fun SettingsTab(
         // Info
         AnimatedVisibility(
             visible = isVisible,
-            enter = fadeIn(tween(400, delayMillis = 400))
+            enter = fadeIn(tween(400, delayMillis = 360))
         ) {
             Column(
                 modifier = Modifier

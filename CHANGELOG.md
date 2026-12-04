@@ -2,6 +2,15 @@
 
 All notable changes to WhisperFlow are documented here.
 
+## [2.7] — Mac Continuity: overlay target selector + phone-to-Mac paste
+
+- **📋 TASK / 🖥️ MAC chip selector** — appears above the waveform when the digital assistant overlay opens (long-press); picks the per-session routing target, persisted, MAC is the default
+- **Mac Continuity routing** — with the MAC chip selected, the transcription is POSTed to the `mac-continuity` service (port 8101, derived from the unified server URL); the service appends every transcription to a text file and best-effort pastes it (⌘V) into the frontmost Mac app
+- **Settings → Connections: Mac Continuity card** — master toggle, status dot, connection test; mutually exclusive with the Tasks / Streak / Assistant toggles in both directions
+- **Fallback** — service unreachable → ⚠️ Mac unreachable toast + phone clipboard
+- **Legacy preserved** — with Mac Continuity off, the overlay behaves exactly as before (chip row hidden, existing auto-routing)
+- **Note** — gradle `versionName` follows the app's internal 1.x line (1.3 this release); this changelog follows the 2.x line. The drift predates this release (HEAD tagged v2.6 carried 1.0).
+
 ## [2.6] — Unified PI SERVER URL
 
 - **Single base URL** — configure `serverUrl` once in Settings; all services (LLM Gateway :8068, Tasks :8058, Streak :8055, Assistant :8073, Auth :8100) derive their endpoints automatically from the same host

@@ -99,4 +99,14 @@ class SettingsDefaultsTest {
             )
         }
     }
+
+    @Test
+    fun `DEFAULT_MC_ENABLED is false — feature off by default`() {
+        assertFalse(SettingsDataStore.DEFAULT_MC_ENABLED)
+    }
+
+    @Test
+    fun `DEFAULT_MC_TARGET is mac`() {
+        assertEquals(SettingsDataStore.MC_TARGET_MAC, SettingsDataStore.DEFAULT_MC_TARGET)
+    }
 }
